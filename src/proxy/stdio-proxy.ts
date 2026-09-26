@@ -62,6 +62,7 @@ export class StdioProxy {
           proxyId: ingest?.proxyId,
           queueCap: ingest?.queueCap,
           spoolPath: ingest?.spoolPath,
+          policyVersion: config.policyVersion,
         })
       : null;
   }
@@ -409,7 +410,10 @@ export class StdioProxy {
   private emitCall(seed: EventSeed): void {
     if (!this.forwarder) return;
     try {
-      this.forwarder.enqueue(buildCallEvent(this.nextEventId(), this.sessionId, seed));
+      this.forwarder.enqueue(buildCallEvent(this.nextEventId(), this.sessionId, {
+        agent: this.config.agent,
+        ...seed,
+      }));
     } catch {
       /* fail open — a telemetry bug must never surface to the agent */
     }

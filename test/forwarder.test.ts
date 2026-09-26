@@ -7,6 +7,7 @@
 // Run: npx tsx test/forwarder.test.ts   (from /home/awpapa/vedis-cli)
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHmac } from 'node:crypto';
 import { AddressInfo } from 'node:net';
 import { mkdtempSync, appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,6 +37,9 @@ interface Stub {
   url: string;
   received: Array<Record<string, unknown>>;
   headers: Record<string, string>;
+  /** The exact bytes posted, so a signature can be checked the way the cockpit checks it. */
+  lastRaw: string;
+  lastBody: Record<string, unknown> | null;
   close: () => void;
 }
 
@@ -43,12 +47,16 @@ function startStub(handler: Handler): Promise<Stub> {
   const stub = {} as Stub;
   stub.received = [];
   stub.headers = {};
+  stub.lastRaw = '';
+  stub.lastBody = null;
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += String(c); });
     req.on('end', () => {
       let body: Record<string, unknown> = {};
       try { body = raw.trim() ? JSON.parse(raw) : {}; } catch { body = { __parse_error: true }; }
+      stub.lastRaw = raw;
+      stub.lastBody = body;
       for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string') stub.headers[k] = v;
       const out = String(req.url || '').includes('/calls') ? handler(body) : { status: 404 };
       const calls = (body.calls as Array<Record<string, unknown>>) ?? [];
@@ -315,6 +323,7 @@ async function main() {
       apiKey: 'sekret',
       proxyId: 'proxy-test-1',
       clientVersion: '0.3.0',
+      policyVersion: 41,
       spoolPath: join(dir, 'env.jsonl'),
     });
     f.enqueue(rec('env_1'));
@@ -323,6 +332,56 @@ async function main() {
     assert.equal(stub.headers['x-vedis-key-id'], 'ik_test');
     assert.match(String(stub.headers.authorization), /^Bearer /, 'bearer auth required');
     assert.equal(stub.headers['content-type'], 'application/json');
+    assert.equal(stub.lastBody && stub.lastBody.policy_version, 41,
+      'policy_version must carry the configured version (§3 policy_skew)');
+    stub.close();
+  });
+
+  // An unversioned policy set must serialize as JSON null, never a leaked NaN.
+  await t(P('policy_version is null when unset and never NaN on the wire'), async () => {
+    const stub = await startStub(() => ({ status: 201, body: { accepted: [], rejected: [] } }));
+    const f = new Forwarder({ endpoint: stub.url, spoolPath: join(dir, 'pv-null.jsonl') });
+    f.enqueue(rec('pv_1'));
+    await drain(f);
+    assert.ok(stub.lastBody, 'a batch was posted');
+    assert.equal(stub.lastBody.policy_version, null, 'unset policy_version must be JSON null');
+    assert.ok(!/NaN/.test(stub.lastRaw), 'NaN must never reach the wire');
+    stub.close();
+  });
+
+  // §4: the cockpit verifies a signature only when BOTH headers are present, and recomputes
+  // 'sha256=' + HMAC(secret, "<ts>.<raw body>"). Assert against the RAW bytes posted exactly as
+  // the cockpit does — a re-serialized body would hide a signing/serialization mismatch.
+  await t(P('§4 HMAC signature verifies against the raw posted body, as the cockpit recomputes it'), async () => {
+    const stub = await startStub(() => ({ status: 201, body: { accepted: [], rejected: [] } }));
+    const f = new Forwarder({
+      endpoint: stub.url, apiKey: 'topsecret', spoolPath: join(dir, 'hmac.jsonl'),
+      now: () => 1_700_000_000_000,
+    });
+    f.enqueue(rec('hmac_1'));
+    await drain(f);
+    const ts = stub.headers['x-vedis-timestamp'];
+    const sig = stub.headers['x-vedis-signature'];
+    assert.equal(ts, '1700000000', 'timestamp must be SECONDS (cockpit compares Date.now()/1000, ±300s)');
+    const expected = 'sha256=' + createHmac('sha256', 'topsecret')
+      .update(`${ts}.${stub.lastRaw}`, 'utf8').digest('hex');
+    assert.equal(sig, expected, 'signature must match the cockpit verify path byte-for-byte');
+    // Negative control: one extra byte in the body must break the signature.
+    const tampered = 'sha256=' + createHmac('sha256', 'topsecret')
+      .update(`${ts}.${stub.lastRaw}x`, 'utf8').digest('hex');
+    assert.notEqual(tampered, sig, 'an extra byte in the body must break the signature');
+    stub.close();
+  });
+
+  // The client version must be the real package version, not a constant that silently drifts.
+  await t(P('clientVersion defaults to the real package.json version, not a hardcoded literal'), async () => {
+    const stub = await startStub(() => ({ status: 201, body: { accepted: [], rejected: [] } }));
+    const pkgVersion = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')).version;
+    const f = new Forwarder({ endpoint: stub.url, spoolPath: join(dir, 'ver.jsonl') });
+    f.enqueue(rec('ver_1'));
+    await drain(f);
+    assert.equal(stub.headers['x-vedis-client-version'], pkgVersion,
+      'the header must equal package.json so a field-shape bug maps to the build that sent it');
     stub.close();
   });
 

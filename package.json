@@ -21,7 +21,7 @@
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && tsx test/forwarder.test.ts && tsx test/audit-bench.ts",
+    "test": "npm run typecheck && tsx test/forwarder.test.ts && tsx test/config.test.ts && tsx test/audit-bench.ts",
     "clean": "rm -rf dist"
   },
   "dependencies": {

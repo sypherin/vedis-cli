@@ -87,6 +87,17 @@ export interface WebhookConfig {
 
 export interface VedisConfig {
   upstream: UpstreamConfig;
+  /**
+   * Free-text label for whoever drives this proxy, written to the ingest record's `agent`
+   * column (INGEST-API.md §5). Without it every row reads 'unknown' and the cockpit's
+   * per-agent detection rules can never match.
+   */
+  agent?: string;
+  /**
+   * Monotonic version of the policy set this proxy evaluated with. Sent as the batch envelope's
+   * `policy_version`; the cockpit records the difference from its own as `policy_skew` (§3).
+   */
+  policyVersion?: number;
   scanner?: ScannerConfig;
   policy?: PolicyConfig;
   filter?: FilterConfig;

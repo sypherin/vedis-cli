@@ -3,8 +3,23 @@ import { resolve } from 'node:path';
 import YAML from 'yaml';
 import type { VedisConfig } from './types.js';
 
-const DEFAULT_CONFIG: VedisConfig = {
+/** A non-numeric or absent policy version must serialize as JSON `null`, not `NaN`. */
+function parsePolicyVersion(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+// A function, not a module-level const. DEFAULT_CONFIG reads process.env, and a const freezes
+// those values at import time, so `VEDIS_AGENT=x vedis proxy` only worked by luck of when the
+// module was first loaded, and a caller that set env after import got a stale shared object.
+function defaultConfig(): VedisConfig {
+  return {
   upstream: {},
+  // The label the cockpit groups calls by. 'unknown' is what an unlabelled proxy has always
+  // produced, so the default keeps rows comparable rather than inventing a new identity.
+  agent: process.env.VEDIS_AGENT ?? 'unknown',
+  policyVersion: parsePolicyVersion(process.env.VEDIS_POLICY_VERSION),
   scanner: {
     enabled: true,
     sensitivity: 'medium',
@@ -33,7 +48,8 @@ const DEFAULT_CONFIG: VedisConfig = {
   rateLimit: {
     requestsPerMinute: 120,
   },
-};
+  };
+}
 
 export function loadConfig(configPath?: string): VedisConfig {
   const paths = configPath
@@ -51,16 +67,18 @@ export function loadConfig(configPath?: string): VedisConfig {
     if (existsSync(abs)) {
       const raw = readFileSync(abs, 'utf-8');
       const parsed = abs.endsWith('.json') ? JSON.parse(raw) : YAML.parse(raw);
-      return mergeConfig(DEFAULT_CONFIG, parsed);
+      return mergeConfig(defaultConfig(), parsed);
     }
   }
 
-  return DEFAULT_CONFIG;
+  return defaultConfig();
 }
 
 function mergeConfig(defaults: VedisConfig, overrides: Partial<VedisConfig>): VedisConfig {
   const merged = {
     upstream: { ...defaults.upstream, ...overrides.upstream },
+    agent: overrides.agent ?? defaults.agent,
+    policyVersion: overrides.policyVersion ?? defaults.policyVersion,
     scanner: { ...defaults.scanner, ...overrides.scanner },
     policy: overrides.policy ?? defaults.policy,
     filter: { ...defaults.filter, ...overrides.filter },

@@ -1,0 +1,98 @@
+// Config-resolution tests.
+//
+// `agent` and `policyVersion` are the two fields the cockpit groups and correlates calls by, and
+// both are set from process.env. They were silently dead for exactly the reason this file tests:
+// the defaults were a module-level const, so env was read at import time and a caller that set
+// env afterwards got a frozen, stale object. Assert the resolution order, not the parse.
+//
+// Run: npx tsx test/config.test.ts   (from /home/awpapa/vedis-cli)
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadConfig } from '../src/config.js';
+
+const results: Array<{ name: string; ok: boolean; error?: string }> = [];
+
+async function t(name: string, fn: () => void): Promise<void> {
+  try {
+    fn();
+    results.push({ name, ok: true });
+    console.log(`  ok   ${name}`);
+  } catch (e) {
+    results.push({ name, ok: false, error: String((e as Error).message ?? e) });
+    console.log(`  FAIL ${name}\n         ${String((e as Error).message ?? e)}`);
+  }
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'vedis-cfg-'));
+const yamlPath = join(dir, 'vedis.config.yaml');
+writeFileSync(
+  yamlPath,
+  'upstream:\n  command: echo\nagent: claude-code\npolicyVersion: 7\n',
+);
+// A path that does not exist forces loadConfig down its no-config-file branch.
+const MISSING = join(dir, 'nope.yaml');
+
+// loadConfig reads process.env, so every case sets exactly the vars it cares about and clears
+// the rest — otherwise a leaked value from a previous case is a passing test for the wrong reason.
+function withEnv(env: Record<string, string | undefined>, fn: () => void): void {
+  const saved = { ...process.env };
+  delete process.env.VEDIS_AGENT;
+  delete process.env.VEDIS_POLICY_VERSION;
+  for (const [k, v] of Object.entries(env)) if (v !== undefined) process.env[k] = v;
+  try {
+    fn();
+  } finally {
+    process.env = saved;
+  }
+}
+
+async function main() {
+  await t('env sets agent and policyVersion (regression: defaults were frozen at import time)', () => {
+    withEnv({ VEDIS_AGENT: 'codex', VEDIS_POLICY_VERSION: '12' }, () => {
+      const c = loadConfig(MISSING);
+      assert.equal(c.agent, 'codex', 'VEDIS_AGENT must reach config.agent');
+      assert.equal(c.policyVersion, 12, 'VEDIS_POLICY_VERSION must reach config.policyVersion as a number');
+    });
+  });
+
+  await t('unset env gives agent=unknown and policyVersion=undefined (never a guessed label)', () => {
+    withEnv({}, () => {
+      const c = loadConfig(MISSING);
+      assert.equal(c.agent, 'unknown', 'an unlabelled proxy stays "unknown", the value its old rows carry');
+      assert.equal(c.policyVersion, undefined, 'absent version stays absent so the wire gets JSON null, not 0');
+    });
+  });
+
+  await t('a non-numeric VEDIS_POLICY_VERSION is dropped, never serialized as NaN', () => {
+    withEnv({ VEDIS_POLICY_VERSION: 'bogus' }, () => {
+      assert.equal(loadConfig(MISSING).policyVersion, undefined, 'NaN must not survive into config');
+    });
+  });
+
+  await t('the config file wins over the environment', () => {
+    withEnv({ VEDIS_AGENT: 'codex', VEDIS_POLICY_VERSION: '12' }, () => {
+      const c = loadConfig(yamlPath);
+      assert.equal(c.agent, 'claude-code', 'an explicit file is the operator intent, env is the fallback');
+      assert.equal(c.policyVersion, 7, 'same for the policy version');
+    });
+  });
+
+  await t('two loadConfig calls are independent objects (no shared mutable default)', () => {
+    withEnv({}, () => {
+      const a = loadConfig(MISSING);
+      const b = loadConfig(MISSING);
+      assert.notEqual(a, b, 'a shared default lets one proxy mutate another proxy\'s config');
+      a.agent = 'mutated';
+      assert.equal(b.agent, 'unknown', 'mutating one config must not leak into the next');
+    });
+  });
+
+  rmSync(dir, { recursive: true, force: true });
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} config tests pass`);
+  process.exit(failed.length ? 1 : 0);
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

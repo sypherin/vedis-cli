@@ -11,6 +11,7 @@
 // client-side seal needs a round-trip per call, which defeats batching. The cockpit seals in
 // the same transaction it inserts (INGEST-API.md §3 step 4) via chain.sealBatch.
 import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
 import { dirname } from 'node:path';
 
 const FLUSH_INTERVAL_MS = 2000;
@@ -19,6 +20,25 @@ const DEFAULT_QUEUE_CAP = 10000;
 const BACKOFF_START_MS = 1000;
 const BACKOFF_CAP_MS = 60000;
 const SPLIT_FLOOR = 1;              // a single record that still 413s is genuinely unsendable
+
+/**
+ * The proxy's own build version, read from package.json instead of hardcoded. The hardcoded
+ * default had drifted to 0.3.0 while the package sat at 0.2.0, which poisons exactly the
+ * correlation the header exists for (§2b: match a field-shape bug to the build that sent it).
+ * Returns undefined on failure so the caller falls back to an explicit marker, never a wrong
+ * version.
+ */
+function readPackageVersion(): string | undefined {
+  try {
+    // dist/proxy/forwarder.js and src/proxy/forwarder.ts both sit two levels below the package
+    // root, so this resolves the same manifest from either build.
+    const manifest = new URL('../../package.json', import.meta.url);
+    const pkg = JSON.parse(readFileSync(manifest, 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Buffers call records and POSTs them to the cockpit in batches.
@@ -45,6 +65,7 @@ export class Forwarder {
   private readonly apiKey?: string;
   private readonly clientVersion: string;
   private readonly proxyId: string;
+  private readonly policyVersion: number | null;
   private batchSeq = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -56,6 +77,7 @@ export class Forwarder {
       apiKey?: string;
       clientVersion?: string;
       proxyId?: string;
+      policyVersion?: number;
       queueCap?: number;
       spoolPath?: string;
       fetchImpl?: typeof fetch;
@@ -65,8 +87,14 @@ export class Forwarder {
     this.endpoint = config.endpoint;
     this.keyId = config.keyId;
     this.apiKey = config.apiKey;
-    this.clientVersion = config.clientVersion ?? '0.3.0';
+    // Precedence: explicit config, then the real package.json version, then an unmistakable
+    // marker. Never a guessed number — a wrong version is worse than an honest unknown here.
+    this.clientVersion = config.clientVersion ?? readPackageVersion() ?? '0.0.0-unknown';
     this.proxyId = config.proxyId ?? process.env.VEDIS_PROXY_ID ?? 'proxy-local';
+    this.policyVersion =
+      typeof config.policyVersion === 'number' && Number.isFinite(config.policyVersion)
+        ? config.policyVersion
+        : null;
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.cap = config.queueCap ?? DEFAULT_QUEUE_CAP;
     this.spoolPath = config.spoolPath ?? process.env.VEDIS_SPOOL ?? 'vedis-audit-spool.jsonl';
@@ -126,9 +154,14 @@ export class Forwarder {
     // shape is not negotiable. `events_lost` rides along so the cockpit can render "N events
     // missing" instead of silently under-reporting (§7); the counter is cleared only on success.
     const body = JSON.stringify({
+      // A batch is replayed verbatim from the spool after a crash, so batch_id has to be baked
+      // in at enqueue-equivalent time rather than stamped per attempt — otherwise the same
+      // logical batch shows up under several ids and the cockpit cannot spot the replay.
       batch_id: `batch_${this.now().toString(36)}_${++this.batchSeq}`,
       proxy_id: this.proxyId,
-      policy_version: null,
+      // null until the operator versions the policy set; the cockpit turns a difference from its
+      // own into `policy_skew` on the row (§3), which is the point of sending it.
+      policy_version: this.policyVersion,
       sent_at: new Date(this.now()).toISOString(),
       events_lost: this.eventsLost,
       calls: batch,
@@ -138,7 +171,7 @@ export class Forwarder {
     try {
       const res = await this.fetchImpl(this.endpoint, {
         method: 'POST',
-        headers: this.headers(),
+        headers: this.headers(body),
         body,
       });
 
@@ -277,7 +310,14 @@ export class Forwarder {
 
   // ── internals ────────────────────────────────────────────────────────────
 
-  private headers(): Record<string, string> {
+  /**
+   * §4 auth headers. The cockpit verifies a signature only when BOTH `x-vedis-timestamp` and
+   * `x-vedis-signature` are present, and its expected value is
+   * `'sha256=' + HMAC_SHA256(secret, "<timestamp>.<rawBody>")` over the exact bytes posted — so
+   * the body signed here must be the same string handed to fetch(). §4 prefers signing over a
+   * bare bearer, and it costs nothing, so it is always on when a secret is configured.
+   */
+  private headers(body: string): Record<string, string> {
     const h: Record<string, string> = {
       'content-type': 'application/json',
       // §2b: required — v1 rejects a batch without it with 400. Without it there is no way to
@@ -285,7 +325,14 @@ export class Forwarder {
       'x-vedis-client-version': this.clientVersion,
     };
     if (this.keyId) h['x-vedis-key-id'] = this.keyId as string;
-    if (this.apiKey) h.authorization = `Bearer ${this.apiKey}`;
+    if (this.apiKey) {
+      h.authorization = `Bearer ${this.apiKey}`;
+      // Seconds, not millis — the cockpit compares against Date.now()/1000 with a ±300s window.
+      const ts = Math.floor(this.now() / 1000);
+      const sig = createHmac('sha256', this.apiKey).update(`${ts}.${body}`, 'utf8').digest('hex');
+      h['x-vedis-timestamp'] = String(ts);
+      h['x-vedis-signature'] = `sha256=${sig}`;
+    }
     return h;
   }
 
