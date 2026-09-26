@@ -14,8 +14,24 @@ import { PolicyEngine } from '../middleware/policy.js';
 import { OutputFilter } from '../middleware/filter.js';
 import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
+import { BrainClient } from '../middleware/brain.js';
+import { Forwarder } from './forwarder.js';
+import { buildCallEvent, type EventSeed } from './ingest-record.js';
 import { getDashboardHTML } from '../dashboard.js';
 import { getLandingHTML } from '../landing.js';
+
+/** Text of an MCP tool result, for the response_digest / response_bytes columns. */
+function responseTextOf(result: unknown): string | null {
+  if (result === null || result === undefined) return null;
+  const content = (result as { content?: unknown }).content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((c) => typeof (c as { text?: unknown })?.text === 'string')
+      .map((c) => String((c as { text?: unknown }).text))
+      .join('\n');
+  }
+  try { return JSON.stringify(result); } catch { return null; }
+}
 
 /**
  * Upstream abstraction — either a spawned child process or an HTTP URL endpoint.
@@ -30,7 +46,10 @@ interface Session {
   id: string;
   upstream: UpstreamHandle;
   res: ServerResponse;
-  pendingRequests: Map<string | number, { method: string; tool?: string; startTime: number }>;
+  pendingRequests: Map<string | number, { method: string; tool?: string; startTime: number; args?: Record<string, unknown> }>;
+  /** Request-side decision, held until the response arrives so one call == one record. */
+  pendingIngestSeed: Map<string | number, EventSeed>;
+  eventSeq: number;
 }
 
 export class SSEServer {
@@ -39,6 +58,8 @@ export class SSEServer {
   private filter: OutputFilter;
   private audit: AuditLogger;
   private rateLimiter: RateLimiter;
+  private brain: BrainClient;
+  private forwarder: Forwarder | null;
   private config: VedisConfig;
   private sessions = new Map<string, Session>();
   private recentLogs: AuditEntry[] = [];
@@ -52,6 +73,22 @@ export class SSEServer {
     this.filter = new OutputFilter(config.filter);
     this.audit = new AuditLogger(config.audit);
     this.rateLimiter = new RateLimiter(config.rateLimit);
+    this.brain = new BrainClient(config.brain);
+
+    // Telemetry only. Absent endpoint => null, and the proxy behaves exactly as before.
+    const ingest = config.ingest;
+    this.forwarder = config.ingest?.enabled && config.ingest?.endpoint
+      ? new Forwarder({
+          endpoint: config.ingest.endpoint!,
+          keyId: ingest?.keyId,
+          apiKey: ingest?.apiKey,
+          clientVersion: ingest?.clientVersion,
+          proxyId: ingest?.proxyId,
+          queueCap: ingest?.queueCap,
+          spoolPath: ingest?.spoolPath,
+          policyVersion: config.policyVersion,
+        })
+      : null;
   }
 
   start(): void {
@@ -68,8 +105,15 @@ export class SSEServer {
         if (!session.res.writableEnded) session.res.end();
         this.sessions.delete(id);
       }
-      this.audit.close();
-      server.close(() => process.exit(0));
+      // Bounded flush of telemetry + audit before exit; an unreachable cockpit must
+      // never hold the server open (unspooled records survive in the spool either way).
+      void Promise.all([
+        this.forwarder?.close(2000) ?? Promise.resolve(),
+        this.audit.drained(),
+      ]).catch(() => { /* fail open */ }).then(() => {
+        this.audit.close();
+        server.close(() => process.exit(0));
+      });
       setTimeout(() => process.exit(1), 5000); // force exit after 5s
     };
     process.on('SIGTERM', shutdown);
@@ -342,8 +386,10 @@ export class SSEServer {
       'Connection': 'keep-alive',
     });
 
-    // Send session ID as first event
-    res.write(`event: endpoint\ndata: /message?sessionId=${sessionId}\n\n`);
+    // Send session ID as first event. Encoded because it is a URL component: a bare UUID is
+    // safe today, but the client must be able to post the path back verbatim whatever the id
+    // format becomes (see the decodeURIComponent on the receiving side in handleMessage).
+    res.write(`event: endpoint\ndata: /message?sessionId=${encodeURIComponent(sessionId)}\n\n`);
 
     // Build the session shell first so callbacks can reference it
     const session: Session = {
@@ -351,9 +397,11 @@ export class SSEServer {
       upstream: null as unknown as UpstreamHandle, // set below
       res,
       pendingRequests: new Map(),
+      pendingIngestSeed: new Map(),
+      eventSeq: 0,
     };
 
-    const onMessage = (msg: JsonRpcMessage) => this.handleUpstreamMessage(session, msg);
+    const onMessage = (msg: JsonRpcMessage) => { void this.handleUpstreamMessage(session, msg); };
     const onExit = () => {
       this.sessions.delete(sessionId);
       if (!res.writableEnded) {
@@ -401,9 +449,9 @@ export class SSEServer {
 
     const session = this.sessions.get(sessionId)!;
 
-    this.readBody(req).then((body) => {
+    this.readBody(req).then(async (body) => {
       const msg = JSON.parse(body) as JsonRpcMessage;
-      this.handleClientMessage(session, msg, res);
+      await this.handleClientMessage(session, msg, res);
     }).catch((err) => {
       const msg = err instanceof Error && err.message === 'Body too large' ? 'Request body too large' : 'Invalid JSON';
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -411,7 +459,7 @@ export class SSEServer {
     });
   }
 
-  private handleClientMessage(session: Session, msg: JsonRpcMessage, res: ServerResponse): void {
+  private async handleClientMessage(session: Session, msg: JsonRpcMessage, res: ServerResponse): Promise<void> {
     const startTime = Date.now();
 
     if (isRequest(msg)) {
@@ -426,22 +474,45 @@ export class SSEServer {
       if (req.method === 'tools/call') {
         const params = req.params as unknown as ToolCallParams;
         const toolName = params?.name ?? 'unknown';
+        let requestRedacted = false;
 
         if (req.id !== undefined) {
-          session.pendingRequests.set(req.id, { method: req.method, tool: toolName, startTime });
+          session.pendingRequests.set(req.id, {
+            method: req.method,
+            tool: toolName,
+            startTime,
+            args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+          });
         }
 
-        // Policy check
+        // 1. Policy check
         const policyResult = this.policy.check(toolName, params?.arguments);
         if (!policyResult.allowed) {
-          console.error(chalk.red(`[vedis] BLOCKED by policy: ${toolName}`));
+          console.error(chalk.red(`[vedis] BLOCKED by policy: ${toolName} — ${policyResult.reason}`));
+          this.trackAudit({
+            timestamp: new Date().toISOString(),
+            direction: 'request',
+            method: req.method,
+            tool: toolName,
+            blocked: true,
+            threats: [],
+            filtered: [],
+            latencyMs: Date.now() - startTime,
+          });
+          this.emitCall(session, {
+            tool: toolName,
+            args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+            verdict: 'deny',
+            reason: policyResult.reason,
+            policyHits: ['policy'],
+            latencyMs: Date.now() - startTime,
+          });
           this.sendSSEError(session, req, -32001, `Vedis policy: ${policyResult.reason}`);
-          res.writeHead(200);
-          res.end();
+          this.endPost(res);
           return;
         }
 
-        // Scan
+        // 2. Input scanning
         const scanResult = this.scanner.scan(JSON.stringify(params));
         if (scanResult.blocked) {
           const threatNames = scanResult.threats.map(t => t.type).join(', ');
@@ -456,10 +527,100 @@ export class SSEServer {
             filtered: [],
             latencyMs: Date.now() - startTime,
           });
+          this.emitCall(session, {
+            tool: toolName,
+            args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+            verdict: 'deny',
+            reason: `scanner: ${threatNames}`,
+            policyHits: ['scanner'],
+            injectionScore: scanResult.score,
+            injectionTier: this.tierForScore(scanResult.score),
+            latencyMs: Date.now() - startTime,
+          });
           this.sendSSEError(session, req, -32002, `Vedis scanner: injection detected (${threatNames})`);
-          res.writeHead(200);
-          res.end();
+          this.endPost(res);
           return;
+        }
+
+        if (scanResult.threats.length > 0) {
+          console.error(chalk.yellow(`[vedis] WARNING on ${toolName}: ${scanResult.threats.map(t => t.type).join(', ')} (score: ${scanResult.score})`));
+        }
+
+        // Deep brain check on the request — only in modes that inspect calls.
+        // 'all' = every call; 'flagged' = only when the local scanner flagged;
+        // 'external' skips requests (agent intent, not untrusted external content).
+        if (this.brain.isEnabled &&
+            (this.brain.mode === 'all' ||
+              (this.brain.mode === 'flagged' && scanResult.threats.length > 0))) {
+          const verdict = await this.brain.analyze({
+            direction: 'request',
+            payload: params,
+            context: { tool: toolName },
+          });
+          if (verdict?.verdict === 'block') {
+            const types = verdict.threats.map((t) => t.type).join(', ') || 'threat detected';
+            console.error(chalk.red(`[vedis] BLOCKED by brain: ${toolName} — ${types}`));
+            this.trackAudit({
+              timestamp: new Date().toISOString(),
+              direction: 'request',
+              method: req.method,
+              tool: toolName,
+              blocked: true,
+              threats: [],
+              filtered: [],
+              latencyMs: Date.now() - startTime,
+            });
+            this.emitCall(session, {
+              tool: toolName,
+              args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+              verdict: 'deny',
+              reason: `brain: ${types}`,
+              policyHits: ['brain'],
+              injectionScore: scanResult.score,
+              injectionTier: this.tierForScore(scanResult.score),
+              latencyMs: Date.now() - startTime,
+            });
+            this.sendSSEError(session, req, -32003, `Vedis brain: ${types}`);
+            this.endPost(res);
+            return;
+          } else if (verdict?.verdict === 'redact' && verdict.redactions.length > 0) {
+            let s = JSON.stringify(req.params);
+            for (const r of verdict.redactions) if (r) s = s.split(r).join('[REDACTED]');
+            try { req.params = JSON.parse(s); } catch { /* keep original args */ }
+            console.error(chalk.magenta(`[vedis] Brain redacted ${verdict.redactions.length} span(s) in ${toolName} args`));
+            requestRedacted = true;
+          }
+        }
+
+        // Log clean request — stdio does this too, and the cockpit's audit view expects
+        // both directions for every proxied call.
+        this.trackAudit({
+          timestamp: new Date().toISOString(),
+          direction: 'request',
+          method: req.method,
+          tool: toolName,
+          blocked: false,
+          threats: scanResult.threats,
+          filtered: [],
+          latencyMs: Date.now() - startTime,
+        });
+
+        // Allowed (possibly flagged) — the record is completed on the response path,
+        // which owns the verdict plus the response digest.
+        if (req.id !== undefined) {
+          session.pendingIngestSeed.set(req.id, {
+            tool: toolName,
+            args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+            verdict: scanResult.threats.length > 0 ? 'flag' : 'allow',
+            reason: scanResult.threats.length > 0
+              ? `scanner: ${scanResult.threats.map((t) => t.type).join(', ')}`
+              : '',
+            policyHits: scanResult.threats.length > 0 ? ['scanner:flag'] : null,
+            injectionScore: scanResult.score,
+            injectionTier: this.tierForScore(scanResult.score),
+            latencyMs: Date.now() - startTime,
+            redacted: requestRedacted,
+          });
         }
       } else if (req.id !== undefined) {
         session.pendingRequests.set(req.id, { method: req.method, startTime });
@@ -468,23 +629,65 @@ export class SSEServer {
 
     // Forward to upstream
     session.upstream.send(msg);
+    this.endPost(res);
+  }
+
+  /**
+   * Answer the POST that carried a JSON-RPC message. The verdict for the call travels back on
+   * the SSE stream, never in this response, so the POST body is empty and its status only ever
+   * means "accepted for processing".
+   */
+  private endPost(res: ServerResponse): void {
+    if (res.writableEnded) return;
     res.writeHead(202);
     res.end();
   }
 
-  private handleUpstreamMessage(session: Session, msg: JsonRpcMessage): void {
+  private async handleUpstreamMessage(session: Session, msg: JsonRpcMessage): Promise<void> {
     if (isResponse(msg)) {
       const resp = msg as JsonRpcResponse;
       const pending = resp.id !== undefined ? session.pendingRequests.get(resp.id) : undefined;
+      const seed = resp.id !== undefined ? session.pendingIngestSeed.get(resp.id) : undefined;
 
       if (pending) {
         session.pendingRequests.delete(resp.id);
+        if (resp.id !== undefined) session.pendingIngestSeed.delete(resp.id);
 
         if (pending.method === 'tools/call' && resp.result) {
+          // 3. Fast local output filter (PII / secrets) — always inline.
           const { filtered, result } = this.filter.filterResult(resp.result);
           if (filtered.length > 0) {
             console.error(chalk.magenta(`[vedis] Filtered: ${filtered.join(', ')}`));
             resp.result = result;
+          }
+
+          // 4. Deep brain check on the response — tool OUTPUTS carry the untrusted
+          // external content where injections hide. Fail-safe: a null verdict keeps
+          // the locally-filtered result. Mode gate: 'flagged' only deep-checks
+          // responses the local filter already touched; 'all'/'external' always do.
+          const checkResponse =
+            this.brain.isEnabled && (this.brain.mode !== 'flagged' || filtered.length > 0);
+          let brainBlocked = false;
+          let outputRedacted = false;
+          if (checkResponse) {
+            const verdict = await this.brain.analyze({
+              direction: 'response',
+              payload: resp.result,
+              context: { tool: pending.tool },
+            });
+            if (verdict?.verdict === 'block') {
+              const types = verdict.threats.map((t) => t.type).join(', ') || 'threat detected';
+              console.error(chalk.red(`[vedis] BLOCKED by brain: ${pending.tool} — ${types}`));
+              brainBlocked = true;
+              delete (resp as { result?: unknown }).result;
+              resp.error = { code: -32003, message: `Vedis brain blocked tool output (${types})` };
+            } else if (verdict?.verdict === 'redact' && verdict.redactions.length > 0) {
+              let s = JSON.stringify(resp.result);
+              for (const r of verdict.redactions) if (r) s = s.split(r).join('[REDACTED]');
+              try { resp.result = JSON.parse(s); } catch { /* keep locally-filtered result */ }
+              console.error(chalk.magenta(`[vedis] Brain redacted ${verdict.redactions.length} span(s) in ${pending.tool} output`));
+              outputRedacted = true;
+            }
           }
 
           this.trackAudit({
@@ -492,10 +695,21 @@ export class SSEServer {
             direction: 'response',
             method: pending.method,
             tool: pending.tool,
-            blocked: false,
+            blocked: brainBlocked,
             threats: [],
             filtered,
             latencyMs: Date.now() - pending.startTime,
+          });
+
+          // One ingest record per tool call, carrying the final verdict + response digest.
+          this.emitCall(session, {
+            tool: pending.tool ?? 'unknown',
+            verdict: brainBlocked ? 'deny' : (seed?.verdict ?? 'allow'),
+            reason: brainBlocked ? 'brain blocked tool output' : (seed?.reason ?? ''),
+            policyHits: brainBlocked ? ['brain:response'] : (seed?.policyHits ?? null),
+            latencyMs: Date.now() - pending.startTime,
+            redacted: filtered.length > 0 || outputRedacted || Boolean(seed?.redacted),
+            responseText: responseTextOf(resp.result),
           });
         }
       }
@@ -505,6 +719,33 @@ export class SSEServer {
     if (!session.res.writableEnded) {
       session.res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
     }
+  }
+
+  /**
+   * Fold a tool call into exactly one ingest record and hand it to the forwarder.
+   * Never throws, never awaited: telemetry must not add latency or break a call (§7).
+   */
+  private emitCall(session: Session, seed: EventSeed): void {
+    if (!this.forwarder) return;
+    try {
+      this.forwarder.enqueue(buildCallEvent(this.nextEventId(session), session.id, {
+        agent: this.config.agent,
+        ...seed,
+      }));
+    } catch {
+      /* fail open — a telemetry bug must never surface to the agent */
+    }
+  }
+
+  private nextEventId(session: Session): string {
+    return `call_${session.id.slice(0, 8)}_${(session.eventSeq += 1)}`;
+  }
+
+  /** Coarse injection tier for the record's injection_tier column. */
+  private tierForScore(score: number): 'low' | 'medium' | 'high' {
+    if (score >= 0.7) return 'high';
+    if (score >= 0.4) return 'medium';
+    return 'low';
   }
 
   private sendSSEError(session: Session, req: JsonRpcRequest, code: number, message: string): void {
