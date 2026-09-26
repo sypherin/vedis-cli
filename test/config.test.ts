@@ -31,6 +31,16 @@ writeFileSync(
   yamlPath,
   'upstream:\n  command: echo\nagent: claude-code\npolicyVersion: 7\n',
 );
+// The wire protocol (INGEST-API.md) and the cockpit's exports are snake_case while the config
+// object is camelCase. An operator copying the documented spelling must not have it dropped.
+const snakePath = join(dir, 'snake.config.yaml');
+writeFileSync(
+  snakePath,
+  'upstream:\n  command: echo\npolicy_version: 9\ningest:\n  key_id: key_1\n  spool_path: /tmp/s.jsonl\n',
+);
+// Both spellings present: the explicit camelCase key is the one that must survive.
+const clashPath = join(dir, 'clash.config.yaml');
+writeFileSync(clashPath, 'upstream:\n  command: echo\npolicyVersion: 3\npolicy_version: 99\n');
 // A path that does not exist forces loadConfig down its no-config-file branch.
 const MISSING = join(dir, 'nope.yaml');
 
@@ -76,6 +86,21 @@ async function main() {
       const c = loadConfig(yamlPath);
       assert.equal(c.agent, 'claude-code', 'an explicit file is the operator intent, env is the fallback');
       assert.equal(c.policyVersion, 7, 'same for the policy version');
+    });
+  });
+
+  await t('the documented snake_case wire spelling is accepted, at top level and nested', () => {
+    withEnv({}, () => {
+      const c = loadConfig(snakePath);
+      assert.equal(c.policyVersion, 9, 'policy_version must map to policyVersion');
+      assert.equal(c.ingest?.keyId, 'key_1', 'ingest.key_id must map to keyId');
+      assert.equal(c.ingest?.spoolPath, '/tmp/s.jsonl', 'ingest.spool_path must map to spoolPath');
+    });
+  });
+
+  await t('an explicit camelCase key wins when both spellings are present', () => {
+    withEnv({}, () => {
+      assert.equal(loadConfig(clashPath).policyVersion, 3, 'camelCase must not be overwritten by the alias');
     });
   });
 

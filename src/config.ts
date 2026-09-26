@@ -51,6 +51,34 @@ function defaultConfig(): VedisConfig {
   };
 }
 
+/**
+ * The wire protocol (INGEST-API.md) and the cockpit's own exports use snake_case
+ * (`policy_version`, `key_id`, `spool_path`), while the config object is camelCase. Without
+ * this, an operator copying the documented wire key into vedis.config.yaml had it dropped
+ * with no warning and the proxy reported `policy_version: null` forever.
+ */
+const SNAKE_KEYS: Record<string, string> = {
+  policy_version: 'policyVersion',
+  key_id: 'keyId',
+  spool_path: 'spoolPath',
+  queue_cap: 'queueCap',
+  proxy_id: 'proxyId',
+  client_version: 'clientVersion',
+  api_key: 'apiKey',
+};
+
+function normalizeKeys(obj: unknown): any {
+  if (Array.isArray(obj)) return obj.map(normalizeKeys);
+  if (obj === null || typeof obj !== 'object') return obj;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const mapped = SNAKE_KEYS[k] ?? k;
+    if (mapped !== k && out[mapped] !== undefined) continue; // explicit camelCase wins
+    out[mapped] = normalizeKeys(v);
+  }
+  return out;
+}
+
 export function loadConfig(configPath?: string): VedisConfig {
   const paths = configPath
     ? [configPath]
@@ -67,7 +95,7 @@ export function loadConfig(configPath?: string): VedisConfig {
     if (existsSync(abs)) {
       const raw = readFileSync(abs, 'utf-8');
       const parsed = abs.endsWith('.json') ? JSON.parse(raw) : YAML.parse(raw);
-      return mergeConfig(defaultConfig(), parsed);
+      return mergeConfig(defaultConfig(), normalizeKeys(parsed));
     }
   }
 
