@@ -254,7 +254,8 @@ export interface AuditEntry {
   latencyMs: number;
   /**
    * Security event name for non-tool-call occurrences the audit stream must carry
-   * (pin_created, tool_added, tool_removed, tool_definition_changed, canary_tripped,
+   * (pin_created, tool_added, tool_removed, tool_readded, tool_duplicate_name,
+   * tool_definition_changed, pin_store_corrupt, call_before_list, canary_tripped,
    * classifier_error, classifier_timeout). Absent on ordinary request/response entries.
    */
   event?: string;

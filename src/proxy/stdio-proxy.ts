@@ -194,8 +194,8 @@ export class StdioProxy {
 
         // 0. Pin gate (§F1): in block mode, refuse calls to tools the pin store has
         // never seen (server added one the operator has not approved).
-        if (this.pins) this.pins.reload();
-        const pinCheck = this.pins?.checkCall(toolName);
+        if (this.pins) this.pins.reload(this.audit);
+        const pinCheck = this.pins?.checkCall(toolName, this.audit);
         if (pinCheck && !pinCheck.allowed) {
           console.error(chalk.red(`[vedis] BLOCKED by pinning: ${toolName} — ${pinCheck.reason}`));
           this.audit.log({

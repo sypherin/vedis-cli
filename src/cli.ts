@@ -180,25 +180,39 @@ pins
     console.log(chalk.bold(`Pins for upstream ${serverKey} (${storeDir})`));
     for (const name of names.sort()) {
       const pin = store.tools[name];
-      const drifted = pin.approvedHash !== undefined && pin.approvedHash !== pin.hash;
-      console.log(`  ${pin.hash.slice(0, 12)}  ${name}${drifted ? chalk.yellow('  (drifted — pending approval)') : ''}`);
+      if (pin.withheldHash !== undefined) {
+        const fields = (pin.withheldFields ?? []).join(', ');
+        console.log(`  ${pin.withheldHash.slice(0, 12)}  ${name}${chalk.yellow(`  (withheld — not approved${fields ? ': ' + fields : ''})`)}`);
+        continue;
+      }
+      const suffix = pin.removedAt !== undefined ? chalk.dim('  (removed from server)') : '';
+      console.log(`  ${pin.hash.slice(0, 12)}  ${name}${suffix}`);
     }
   });
 
 pins
   .command('approve [tool] [hash]')
-  .description('Approve a drifted/added tool (or --all) so block mode stops refusing it. Optional hash = the new definition hash from the audit event.')
-  .option('--all', 'Approve every pending tool')
+  .description('Approve the exact withheld definition of a tool (or --all). Optional hash = attest a specific definition hash from the audit event instead of the withheld one.')
+  .option('--all', 'Approve every withheld tool')
   .option('-c, --config <path>', 'Config file path')
   .action((tool: string | undefined, hash: string | undefined, opts: { all?: boolean; config?: string }) => {
     const { storeDir, serverKey } = pinContext(opts.config);
     const target = opts.all || tool === undefined ? '*' : tool;
-    const done = PinStore.approve(storeDir, serverKey, target, hash);
-    if (done.length === 0) {
-      console.log(chalk.dim('Nothing to approve (no matching pin in the store).'));
+    let done;
+    try {
+      done = PinStore.approve(storeDir, serverKey, target, hash);
+    } catch (err) {
+      console.error(chalk.red((err as Error).message));
+      process.exitCode = 1;
       return;
     }
-    for (const name of done) console.log(chalk.green(`Approved ${name} — the proxy will pin the approved definition on its next check.`));
+    if (done.length === 0) {
+      console.log(chalk.dim('Nothing to approve (no withheld tools in the store).'));
+      return;
+    }
+    for (const { name, hash: h } of done) {
+      console.log(chalk.green(`Approved ${name} @ ${h} — the proxy adopts it only while the live definition still matches this hash.`));
+    }
   });
 
 pins

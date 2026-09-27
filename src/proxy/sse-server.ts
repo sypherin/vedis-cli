@@ -502,8 +502,8 @@ export class SSEServer {
 
         // 0. Pin gate (§F1): in block mode, refuse calls to tools the pin store has
         // never seen (server added one the operator has not approved).
-        if (this.pins) this.pins.reload();
-        const pinCheck = this.pins?.checkCall(toolName);
+        if (this.pins) this.pins.reload({ log: (e) => this.trackAudit(e) });
+        const pinCheck = this.pins?.checkCall(toolName, { log: (e) => this.trackAudit(e) });
         if (pinCheck && !pinCheck.allowed) {
           console.error(chalk.red(`[vedis] BLOCKED by pinning: ${toolName} — ${pinCheck.reason}`));
           this.trackAudit({
