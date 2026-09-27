@@ -127,8 +127,9 @@ its command/args or URL) under `storePath`, which defaults to `~/.vedis/pins`.
 A canary is a fake secret you plant where only an exfiltrator would ever read
 it — a credentials file, an env var, a row in a table. Vedis watches every
 outgoing `tools/call` argument (deep, every string leaf) for the planted
-values, matching them plain, URL-encoded and base64-encoded. A hit means
-something is carrying your planted secret outward.
+values, matching them plain, URL-encoded, base64/base64url-encoded at any byte
+offset, and hex-encoded (lower or upper case). A hit means something is carrying
+your planted secret outward.
 
 ```yaml
 canaries:
@@ -151,6 +152,11 @@ On a hit Vedis writes a `canary_tripped` audit event naming the tool, the
 canary id, the encoding form and the argument path — never the canary value
 itself. In `block` mode the call is refused with a JSON-RPC error; in `warn`
 mode it proceeds after the event.
+
+Known limits: the value must appear whole in a single argument (a value split
+across several arguments is not detected), matching is case-sensitive, other
+encodings (gzip, rot13, custom) are not checked, and only `tools/call`
+arguments are scanned.
 
 ### Remote injection classifier
 

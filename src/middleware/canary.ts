@@ -14,8 +14,8 @@ import type { CanaryConfig, AuditEntry } from '../types.js';
 
 export interface CanaryHit {
   id: string;
-  /** How the value was encoded in the argument: 'plain' | 'url' | 'base64'. */
-  form: 'plain' | 'url' | 'base64';
+  /** How the value was encoded in the argument: 'plain' | 'url' | 'base64' | 'hex'. */
+  form: 'plain' | 'url' | 'base64' | 'hex';
   /** Dotted path of the string leaf inside the arguments object. */
   path: string;
 }
@@ -32,14 +32,49 @@ interface Variant {
   needle: string;
 }
 
+/**
+ * The base64 of a value only appears verbatim in a larger base64 blob when the
+ * value starts at a byte offset divisible by 3; at other offsets the grouping
+ * shifts and the encoded form differs. For each offset k in {0,1,2}, encode
+ * k NUL bytes followed by the value, then drop the leading characters that
+ * depend on the NUL padding and the trailing characters that depend on whatever
+ * follows — what remains is fully determined by the value alone, so it matches
+ * at ANY offset. (k = 0 yields the plain base64 of the value.)
+ *
+ * The dropped tail must cover every character a following byte can influence.
+ * With `pad + value` encoded unpadded, the last character holds
+ * `(k + value.length) % 3 || 3` value bytes and a following byte shares it, so
+ * drop that many characters (1, 2, or 3). Dropping one fewer lets a near-miss
+ * value (last character changed) still match the needle. The padding `=`
+ * characters are not part of that count, so they are stripped before slicing.
+ */
+function b64OffsetCores(value: string, urlAlphabet: boolean): string[] {
+  const buf = Buffer.from(value, 'utf-8');
+  const cores: string[] = [];
+  for (let k = 0; k < 3; k++) {
+    const enc = Buffer.concat([Buffer.alloc(k, 0), buf])
+      .toString(urlAlphabet ? 'base64url' : 'base64')
+      .replace(/=+$/, '');
+    const head = Math.ceil((k * 4) / 3);
+    const tail = ((k + buf.length) % 3) || 3;
+    const core = enc.slice(head, enc.length - tail);
+    if (core.length > 0) cores.push(core);
+  }
+  return cores;
+}
+
 function variants(value: string): Variant[] {
   const out: Variant[] = [{ form: 'plain', needle: value }];
   const encoded = encodeURIComponent(value);
   if (encoded !== value) out.push({ form: 'url', needle: encoded });
-  const b64 = Buffer.from(value, 'utf-8').toString('base64');
-  out.push({ form: 'base64', needle: b64 });
-  const b64url = b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  if (b64url !== b64) out.push({ form: 'base64', needle: b64url });
+  for (const urlAlphabet of [false, true]) {
+    for (const core of b64OffsetCores(value, urlAlphabet)) {
+      out.push({ form: 'base64', needle: core });
+    }
+  }
+  const hexLower = Buffer.from(value, 'utf-8').toString('hex');
+  out.push({ form: 'hex', needle: hexLower });
+  out.push({ form: 'hex', needle: hexLower.toUpperCase() });
   return out;
 }
 
@@ -82,26 +117,28 @@ export class CanaryGuard {
     return this.action === 'block';
   }
 
-  /** Deep-scan tool-call arguments for every canary value (plain / URL-encoded / base64). */
+  /** Deep-scan tool-call arguments for every canary value (plain / URL-encoded /
+   * base64 at any offset / hex). */
   scanArguments(args: unknown): CanaryHit[] {
     if (this.tokens.length === 0) return [];
     const leaves: Array<{ path: string; text: string }> = [];
     stringLeaves(args, '', leaves);
     const hits: CanaryHit[] = [];
-    const seen = new Set<string>();
+    const best = new Map<string, Variant>();
+    const formRank: Record<CanaryHit['form'], number> = { plain: 3, url: 2, base64: 1, hex: 1 };
     for (const token of this.tokens) {
       for (const leaf of leaves) {
         for (const v of token.variants) {
-          if (leaf.text.includes(v.needle)) {
-            const key = `${token.id}\u0000${v.form}\u0000${leaf.path}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              hits.push({ id: token.id, form: v.form, path: leaf.path });
-            }
-            break; // one form per leaf is enough
-          }
+          if (!leaf.text.includes(v.needle)) continue;
+          const key = `${token.id}\u0000${leaf.path}`;
+          const prev = best.get(key);
+          if (prev === undefined || formRank[v.form] > formRank[prev.form]) best.set(key, v);
         }
       }
+    }
+    for (const [key, v] of best) {
+      const [id, path] = key.split('\u0000');
+      hits.push({ id: id!, form: v.form, path });
     }
     return hits;
   }

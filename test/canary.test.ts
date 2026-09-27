@@ -224,6 +224,52 @@ async function main() {
     assert.equal(g.scanArguments({ payload: b64url })[0]?.form, 'base64');
   });
 
+  await t('base64 at any byte offset: prefixes of length 0,1,2,20 + trailing text, both alphabets', () => {
+    const g = new CanaryGuard(cfg('block', { id: 'aws-key-1', value: CANARY }));
+    // A near-miss that changes only the LAST value byte is inherently ambiguous
+    // at the tail of the core (that byte shares its base64 character with the
+    // following text, which the core must drop), so the near-miss changes an
+    // early byte instead — every core begins with characters it disturbs.
+    const near = 'B' + CANARY.slice(1);
+    let hits = 0;
+    let nearMisses = 0;
+    for (const prefixLen of [0, 1, 2, 20]) {
+      const prefix = 'aws_access_key_id = '.slice(0, prefixLen);
+      const inner = prefix + CANARY + ' trailing text';
+      const innerNear = prefix + near + ' trailing text';
+      for (const enc of ['base64', 'base64url'] as const) {
+        const blob = Buffer.from(inner, 'utf8').toString(enc);
+        const found = g.scanArguments({ blob });
+        assert.equal(found.length, 1, `prefix ${prefixLen} ${enc}: ${JSON.stringify(found)}`);
+        assert.deepEqual(found[0], { id: 'aws-key-1', form: 'base64', path: 'blob' });
+        hits++;
+        // the same blob built from a near-miss value must not hit
+        const blobNear = Buffer.from(innerNear, 'utf8').toString(enc);
+        assert.equal(g.scanArguments({ blob: blobNear }).length, 0,
+          `near-miss prefix ${prefixLen} ${enc}`);
+        nearMisses++;
+      }
+    }
+    assert.ok(hits >= 5, `expected 5 or more offset hits, got ${hits}`);
+    assert.equal(nearMisses, 8, 'every near-miss blob was checked');
+  });
+
+  await t('hex hit: lowercase and uppercase hex match with form "hex"; near-miss does not', () => {
+    const g = new CanaryGuard(cfg('block', { id: 'aws-key-1', value: CANARY }));
+    const hex = Buffer.from(CANARY, 'utf8').toString('hex');
+    const lower = g.scanArguments({ blob: `dump ${hex} end` });
+    assert.equal(lower.length, 1, JSON.stringify(lower));
+    assert.deepEqual(lower[0], { id: 'aws-key-1', form: 'hex', path: 'blob' });
+    const upper = g.scanArguments({ blob: hex.toUpperCase() });
+    assert.equal(upper.length, 1);
+    assert.deepEqual(upper[0], { id: 'aws-key-1', form: 'hex', path: 'blob' });
+    // one character different, same length and alphabet
+    const nearHex = hex.slice(0, -2) + (hex.endsWith('00') ? '11' : '00');
+    assert.notEqual(nearHex, hex);
+    assert.equal(g.scanArguments({ blob: nearHex }).length, 0);
+    assert.equal(g.scanArguments({ blob: nearHex.toUpperCase() }).length, 0);
+  });
+
   await t('near-miss: one character different is NOT a hit', () => {
     const g = new CanaryGuard(cfg('block', { id: 'aws-key-1', value: CANARY }));
     const near = CANARY.slice(0, -1) + (CANARY.endsWith('C') ? 'D' : 'C');
