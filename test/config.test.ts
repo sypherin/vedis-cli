@@ -171,6 +171,30 @@ async function main() {
     });
   });
 
+  await t('classifier timeout_ms: 2s warns and falls back to the default 2000', () => {
+    withEnv({}, () => {
+      const p = clfYaml('clf-timeout.yaml', '  timeout_ms: 2s\n');
+      let c!: ReturnType<typeof loadConfig>;
+      const lines = withStderrCapture(() => { c = loadConfig(p); });
+      assert.equal(c.classifier?.timeoutMs, 2000, 'NaN must never reach the per-chunk POST timer');
+      assert.equal(lines.length, 1, 'exactly one warning, got ' + lines.length + ': ' + lines.join(' | '));
+      assert.match(lines[0], /timeout_ms/);
+      assert.match(lines[0], /2s/);
+    });
+  });
+
+  await t('classifier chunk_overlap: -5 warns and falls back to the default 200', () => {
+    withEnv({}, () => {
+      const p = clfYaml('clf-overlap.yaml', '  chunk_overlap: -5\n');
+      let c!: ReturnType<typeof loadConfig>;
+      const lines = withStderrCapture(() => { c = loadConfig(p); });
+      assert.equal(c.classifier?.chunkOverlap, 200, 'a negative overlap must never reach the chunker');
+      assert.equal(lines.length, 1, 'exactly one warning, got ' + lines.length + ': ' + lines.join(' | '));
+      assert.match(lines[0], /chunk_overlap/);
+      assert.match(lines[0], /-5/);
+    });
+  });
+
   await t('classifier chunk_chars: the quoted string "2000" converts with no warning', () => {
     withEnv({}, () => {
       const p = clfYaml('clf-quoted.yaml', '  chunk_chars: "2000"\n');
