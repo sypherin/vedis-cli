@@ -152,6 +152,10 @@ export interface ClassifierConfig {
   chunkChars?: number;
   /** Characters repeated between consecutive chunks. Default 200. */
   chunkOverlap?: number;
+  /** Overall wall-clock deadline for one scan across ALL its chunks. Default 10000.
+   * `timeoutMs` bounds a single chunk POST; this bounds the whole scan, so a slow
+   * classifier cannot hold one call for (number of chunks) × `timeoutMs`. */
+  maxScanMs?: number;
 }
 
 export interface UpstreamConfig {

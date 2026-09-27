@@ -54,6 +54,7 @@ export class ClassifierGuard {
   private readonly failMode: 'open' | 'closed';
   private readonly chunkChars: number;
   private readonly chunkOverlap: number;
+  private readonly maxScanMs: number;
   readonly scanArguments: boolean;
   readonly scanResponses: boolean;
 
@@ -69,6 +70,7 @@ export class ClassifierGuard {
     this.scanResponses = config?.scanResponses ?? false;
     this.chunkChars = config?.chunkChars ?? 2000;
     this.chunkOverlap = Math.max(0, config?.chunkOverlap ?? 200);
+    this.maxScanMs = config?.maxScanMs ?? 10000;
     this.active = (config?.enabled ?? false) && this.url.length > 0;
   }
 
@@ -88,6 +90,11 @@ export class ClassifierGuard {
    * first chunk scoring >= threshold; otherwise the highest chunk score wins. A
    * failure in any chunk aborts the scan: exactly one failure verdict — and thus
    * one audit event — per scan, never one per chunk.
+   *
+   * `timeoutMs` bounds one chunk POST; `maxScanMs` bounds the WHOLE scan. Without
+   * it a slow classifier could hold one call for (number of chunks) × `timeoutMs`.
+   * When the deadline passes the scan stops with one `classifier_timeout` verdict,
+   * like any other failure — failMode decides what the caller does with it.
    */
   async scan(text: string, direction: 'request' | 'response'): Promise<ClassifierScanResult> {
     const started = Date.now();
@@ -101,6 +108,9 @@ export class ClassifierGuard {
 
     let best: ParsedResponse | null = null;
     for (const chunk of splitForChunking(text, this.chunkChars, this.chunkOverlap)) {
+      if (Date.now() - started >= this.maxScanMs) {
+        return this.failure(direction, started, `classifier scan timed out after ${this.maxScanMs}ms (overall deadline)`);
+      }
       const outcome = await this.scanChunk(chunk, direction, started);
       if ('failure' in outcome) return outcome.failure;
       if (outcome.parsed.score >= this.threshold) {
@@ -150,7 +160,10 @@ export class ClassifierGuard {
     started: number,
   ): Promise<{ parsed: ParsedResponse } | { failure: ClassifierScanResult }> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    // Never let one chunk POST run past the scan's overall deadline.
+    const budget = Math.max(0, this.maxScanMs - (Date.now() - started));
+    const ms = Math.min(this.timeoutMs, budget);
+    const timer = setTimeout(() => controller.abort(), ms);
     try {
       const resp = await fetch(this.url, {
         method: 'POST',
@@ -170,7 +183,7 @@ export class ClassifierGuard {
     } catch (err) {
       const aborted = controller.signal.aborted;
       const why = aborted
-        ? `classifier timed out after ${this.timeoutMs}ms`
+        ? `classifier timed out after ${ms}ms`
         : `classifier unreachable: ${err instanceof Error ? err.message : String(err)}`;
       return { failure: this.failure(direction, started, why) };
     } finally {

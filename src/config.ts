@@ -78,6 +78,7 @@ function defaultConfig(): VedisConfig {
     scanResponses: false,
     chunkChars: 2000,
     chunkOverlap: 200,
+    maxScanMs: 10000,
   },
   };
 }
@@ -103,6 +104,7 @@ const SNAKE_KEYS: Record<string, string> = {
   timeout_ms: 'timeoutMs',
   chunk_chars: 'chunkChars',
   chunk_overlap: 'chunkOverlap',
+  max_scan_ms: 'maxScanMs',
 };
 
 function normalizeKeys(obj: unknown): any {

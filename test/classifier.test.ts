@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
-import { ClassifierGuard, parseClassifierBody, splitForChunking } from '../src/middleware/classifier.js';
+import { ClassifierGuard, classifyForProxy, parseClassifierBody, splitForChunking } from '../src/middleware/classifier.js';
 import type { AuditEntry } from '../src/types.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -499,6 +499,50 @@ async function main() {
     );
     assert.equal(respErr.event, 'classifier_error');
     assert.equal(respErr.direction, 'response');
+  });
+
+  // ---------------- A. unit: overall per-scan deadline (maxScanMs) ----------------
+
+  await t('unit maxScanMs: a slow classifier over 40 chunks stops at the deadline with one timeout, fail-closed blocks', async () => {
+    fake.mode = () => ({ status: 200, body: '{"score":0.05}', delayMs: 50 });
+    const before = fake.postLengths.length;
+    const g = new ClassifierGuard(cfg({
+      url: fake.url, chunkChars: 100, chunkOverlap: 0, maxScanMs: 500, timeoutMs: 2000, failMode: 'closed',
+    }));
+    const t0 = Date.now();
+    const r = await g.scan('x'.repeat(4000), 'request'); // 40 chunks at 100 chars
+    const elapsed = Date.now() - t0;
+    assert.equal(r.verdict.outcome, 'fail_closed', 'failMode=closed must refuse when the deadline passes');
+    assert.equal(r.blocked, true);
+    assert.match(r.verdict.error!, /timed out/);
+    assert.ok(elapsed < 1500, 'the deadline must cut the scan short, took ' + elapsed + 'ms');
+    const posts = fake.postLengths.slice(before);
+    assert.ok(posts.length < 40, 'the scan must stop at the deadline, got ' + posts.length + ' POSTs for a 40-chunk text');
+    // The verdict must be NAMED as a timeout, not an error, by the audit-entry derivation.
+    const ev = ClassifierGuard.auditEntry(r.verdict, 'echo', 'tools/call', 'closed');
+    assert.equal(ev.event, 'classifier_timeout');
+    assert.equal(ev.blocked, true);
+  });
+
+  // ---------------- A. unit: classifyForProxy backup catch (897fb9a) ----------------
+
+  await t('unit classifyForProxy backup catch: a scan() that throws yields one classifier_error and the failMode verdict', async () => {
+    class ThrowingGuard extends ClassifierGuard {
+      override async scan(): Promise<never> {
+        throw new Error('boom in scan');
+      }
+    }
+    for (const mode of ['open', 'closed'] as const) {
+      const guard = new ThrowingGuard(cfg({ url: 'http://127.0.0.1:9/classify', failMode: mode }));
+      const audit = { entries: [] as AuditEntry[], log(e: AuditEntry) { this.entries.push(e); } };
+      const r = await classifyForProxy(guard, 'text', 'request', 'echo', 'tools/call', audit);
+      assert.equal(r.blocked, mode === 'closed', 'failMode=' + mode + ' must ' + (mode === 'closed' ? 'block' : 'allow'));
+      assert.equal(audit.entries.length, 1, 'exactly one audit entry for failMode=' + mode + ', got ' + audit.entries.length);
+      assert.equal(audit.entries[0].event, 'classifier_error');
+      assert.equal(audit.entries[0].blocked, mode === 'closed');
+      assert.match(audit.entries[0].detail!, /boom in scan/);
+      assert.match(audit.entries[0].detail!, new RegExp('failMode=' + mode));
+    }
   });
 
   // ---------------- B. e2e: real proxy + fake classifier, SSE transport ----------------

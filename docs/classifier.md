@@ -63,10 +63,12 @@ classifier:
   scanResponses: false     # scan tools/call results (response path)
   chunkChars: 2000         # max characters per classifier request (0 disables)
   chunkOverlap: 200        # characters repeated between consecutive chunks
+  maxScanMs: 10000         # wall-clock deadline for one scan across ALL its chunks
 ```
 
 Snake_case keys (`timeout_ms`, `fail_mode`, `scan_arguments`, `scan_responses`,
-`chunk_chars`, `chunk_overlap`) are accepted too. An invalid `failMode` logs a
+`chunk_chars`, `chunk_overlap`, `max_scan_ms`) are accepted too. An invalid
+`failMode` logs a
 warning at startup and falls back to `open`. If `enabled: true` but `url` is
 empty the guard stays inert.
 
@@ -94,6 +96,10 @@ truncate honestly, the proxy splits the text and scans the pieces itself:
   `classifier_timeout` audit event for the whole scan, not one per chunk.
 - `chunkChars: 0` disables chunking — the text goes out in one request,
   whatever its length.
+- `timeoutMs` bounds a single chunk POST; `maxScanMs` bounds the **whole scan**.
+  Once a scan has run longer than `maxScanMs` it stops with one
+  `classifier_timeout` (failMode then decides), so a slow classifier cannot hold
+  one call for (number of chunks) × `timeoutMs`.
 
 Each chunk is a separate `POST` on the wire, so a long response costs one
 round-trip per window up to the first hit. With the defaults (2000/200) a
