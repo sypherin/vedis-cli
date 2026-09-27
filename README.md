@@ -122,6 +122,11 @@ Key order in the JSON never changes a hash; a description-only change always
 does. The pin store is one JSON file per upstream server (keyed by a hash of
 its command/args or URL) under `storePath`, which defaults to `~/.vedis/pins`.
 
+Known limits: a tool that reverts to its approved definition while withheld
+stays refused until the next proxy start; `pins reset` while a proxy runs does
+not clear that proxy's withheld set; and a concurrent `pins approve` during a
+proxy persist can be lost, so approve again.
+
 ### Canary tokens (exfiltration tripwires)
 
 A canary is a fake secret you plant where only an exfiltrator would ever read

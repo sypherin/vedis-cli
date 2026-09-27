@@ -17,9 +17,10 @@ Every spec claim below was re-read from those pages, not recalled.
 
 The 2026-07-28 revision (current as of fetch date) makes the protocol core
 **stateless**: the `initialize`/`notifications/initialized` handshake and the
-`Mcp-Session-Id` header are gone; protocol version, client capabilities and
-client info travel per-request in `_meta` under `io.modelcontextprotocol/`
-keys, and `server/discover` is the discovery call (servers **MUST** implement
+`Mcp-Session-Id` header are gone; protocol version and client capabilities
+travel per-request in `_meta` under `io.modelcontextprotocol/` keys (client
+info travels there too and is SHOULD, not required), and `server/discover` is
+the discovery call (servers **MUST** implement
 it; clients **MAY** call it). On Streamable
 HTTP, `Mcp-Method` (every request) and `Mcp-Name` (tools/resources/prompts
 calls) become **required** headers that the server must validate against the
@@ -143,8 +144,9 @@ layer the stateless core preserves:
 3. **`_meta` awareness in the audit layer** (cheap, high security value):
    record `io.modelcontextprotocol/protocolVersion` and `clientInfo` per call
    in the ingest record (`src/proxy/ingest-record.ts`) — with the handshake
-   gone, per-request client identity is the only attribution signal a security
-   proxy gets, and today vedis attributes nothing.
+   gone, per-request client identity is the attribution signal a security
+   proxy gets when the client sends it (`clientInfo` is SHOULD, not MUST), and
+   today vedis attributes nothing.
 4. **Keep new error codes ≤ `-32019`** (row 9-minor) — a one-line convention
    note, already true.
 

@@ -331,6 +331,57 @@ async function main() {
     assert.equal(out.result.tools.length, 2, 're-added tool visible');
   });
 
+  await t('initialised-empty store (createdAt set, tools {}): a new tool is tool_added, never pin_created', () => {
+    const storeDir = join(dir, 'pins-init-empty');
+    const key = 'initempty';
+    // A store that exists with zero tools is INITIALISED: the server answered
+    // tools/list with [] earlier (or every pin was removed). TOFU must not re-arm.
+    PinStore.writeStore(storeDir, key, {
+      version: 1, serverKey: key,
+      createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', tools: {},
+    });
+    const store = new PinStore(storeDir, key, 'block');
+    const sink = fakeSink();
+    const out = store.inspectToolList(list(clone(BASE)), sink);
+    assert.ok(out);
+    assert.deepEqual(out.events.map((e) => e.event), ['tool_added'],
+      'an initialised-empty store must treat a new tool as an ADD, not first-sight');
+    assert.equal(out.events[0]!.blocked, true, 'block mode must hide the new tool');
+    assert.deepEqual(out.result.tools, [], 'new tool must be dropped from what the agent sees');
+    const refused = store.checkCall('search');
+    assert.equal(refused.allowed, false, 'the withheld new tool must not be callable');
+    assert.equal(readFileSync(PinStore.storePathFor(storeDir, key), 'utf-8').includes('2020-01-01'), true,
+      'the withheld entry must not clobber the store createdAt stamp');
+  });
+
+  await t('block mode: withheld NEW tool listed again stays tool_added, never tool_definition_changed', () => {
+    const storeDir = join(dir, 'pins-withheld-new');
+    const key = 'withheldnew';
+    const store = new PinStore(storeDir, key, 'block');
+    const sink = fakeSink();
+    store.inspectToolList(list(clone(BASE)), sink); // TOFU initialises the store
+    const out1 = store.inspectToolList(list(clone(BASE), other()), sink);
+    assert.ok(out1);
+    assert.deepEqual(out1.events.map((e) => e.event), ['tool_added']);
+    // The same unapproved new tool appears in every later tools/list: each is still a
+    // pending ADD (it was never approved), not a drift of an existing pin.
+    const out2 = store.inspectToolList(list(clone(BASE), other()), sink);
+    assert.ok(out2);
+    const names2 = out2.events.map((e) => e.event);
+    assert.deepEqual(names2, ['tool_added'], 're-listing an unapproved new tool must stay tool_added, got: ' + names2.join(','));
+    assert.equal(out2.events[0]!.blocked, true);
+    assert.deepEqual(out2.result.tools.map((x: any) => x.name), ['search'], 'still hidden from the agent');
+    assert.equal(store.checkCall('fetch').allowed, false, 'still refused');
+    // Approving the withheld definition ends the pending state: later lists are clean.
+    PinStore.approve(storeDir, key, 'fetch');
+    store.reload();
+    const out3 = store.inspectToolList(list(clone(BASE), other()), sink);
+    assert.ok(out3);
+    assert.deepEqual(out3.events.map((e) => e.event), [], 'after approve the tool is pinned, no events');
+    assert.deepEqual(out3.result.tools.map((x: any) => x.name), ['search', 'fetch'], 'approved tool visible');
+    assert.equal(store.checkCall('fetch').allowed, true, 'approved tool callable');
+  });
+
   await t('duplicate tool names in one list: tool_duplicate_name; block mode hides every copy', () => {
     const dup = { ...clone(BASE), description: 'second copy, different schema' };
     const store = newStore(dir, 'warn');
@@ -502,6 +553,8 @@ async function main() {
     assert.deepEqual(out.result.tools, [], 'block mode must serve an empty tool list while the store is corrupt');
     assert.equal(out.events.length, 0, 'no pin events while corrupt');
     assert.equal(fresh.checkCall('search').allowed, false, 'block mode must refuse every call while corrupt');
+    assert.match(fresh.checkCall('search').reason, /pins reset/,
+      'the corrupt-store refusal must tell the operator the recovery command');
     assert.equal(fresh.checkCall('anything').allowed, false, 'refusal covers unknown tools too');
     const corrupt = sink.entries.filter((e) => e.event === 'pin_store_corrupt');
     assert.equal(corrupt.length, 1, 'expected exactly 1 pin_store_corrupt, got ' + corrupt.length);

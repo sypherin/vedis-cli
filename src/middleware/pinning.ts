@@ -218,7 +218,8 @@ export class PinStore {
         this.storeState = 'missing';
         this.quarantinedCorrupt = true;
       } catch {
-        /* quarantine failed (permissions): stay corrupt and behave like block mode */
+        /* quarantine failed (permissions): stay corrupt — tools/list is emptied and
+         * every call refused until "vedis pins reset" (warn-mode checkCall still allows) */
       }
     }
     this.data = data;
@@ -257,11 +258,14 @@ export class PinStore {
     if (this.data.createdAt === undefined && data.createdAt !== undefined) this.data.createdAt = data.createdAt;
   }
 
-  /** Live pins as seen by the proxy (approved hash wins after `pins approve`). */
+  /** Live pins as seen by the proxy (approved hash wins after `pins approve`).
+   * A withheld-before-ever-approved entry carries hash '' and no approvedHash: that is
+   * NOT a usable pin, so it reads as undefined and a re-list stays a pending ADD. */
   private effectiveHash(name: string): string | undefined {
     const pin = this.data.tools[name];
     if (!pin) return undefined;
-    return pin.approvedHash ?? pin.hash;
+    const eff = pin.approvedHash ?? pin.hash;
+    return eff === '' ? undefined : eff;
   }
 
   /** Remember a definition this proxy withheld from the agent (block mode) by
@@ -400,36 +404,12 @@ export class PinStore {
           this.data.tools[name] = { ...fh, name, pinnedAt: now };
           kept.push(tool);
         } else {
-          const prev = this.data.tools[name];
-          if (prev) {
-            // A previously-removed pin: the same definition returning is a re-add, not
-            // a new tool; a different one is drift against the old pin.
-            if (prev.hash === hash) {
-              delete prev.removedAt;
-              events.push({
-                event: 'tool_readded', tool: name, detail: `hash=${hash}`, blocked: false,
-              });
-              kept.push(tool);
-              continue;
-            }
-            const changed = changedFields(prev, tool as Record<string, unknown>, hash);
-            const blocked = this.mode === 'block';
-            events.push({
-              event: 'tool_definition_changed', tool: name,
-              detail: `fields=${changed.join(',')} old=${prev.hash} new=${hash} (tool had been removed)`
-                + (blocked ? ' (hidden from agent; run vedis pins approve)' : ''),
-              blocked,
-            });
-            if (!blocked) {
-              const fh = fieldHashes(tool as Record<string, unknown>);
-              this.data.tools[name] = { ...fh, name, pinnedAt: prev.pinnedAt };
-              kept.push(tool);
-            } else {
-              this.withhold(name, tool as Record<string, unknown>, now);
-              withheldDirty = true;
-            }
-            continue;
-          }
+          // effectiveHash() returns undefined only when the tool has no usable pin, so
+          // there is no previously-removed pin to compare against here (a removed pin
+          // keeps its hash and lands in the pinned !== undefined branch). A store entry
+          // with no effective hash is a tool withheld before it was ever approved (block
+          // mode hid a new tool): listing it again is still a pending ADD, never a
+          // definition change, and it stays withheld.
           const blocked = this.mode === 'block';
           events.push({
             event: 'tool_added', tool: name,
@@ -563,7 +543,8 @@ export class PinStore {
     // Drift is only remembered in memory (pending) between sessions: a call arriving
     // before this session has listed the tool with its approved hash could slip past a
     // drifted definition, so require a fresh tools/list first.
-    if (this.seenThisSession.get(toolName) !== this.effectiveHash(toolName)) {
+    const eff = this.effectiveHash(toolName);
+    if (eff === undefined || this.seenThisSession.get(toolName) !== eff) {
       return {
         allowed: false,
         reason: `tool "${toolName}" has not been listed with its approved definition in this proxy session — run tools/list first (vedis block mode refuses call-before-list)`,
