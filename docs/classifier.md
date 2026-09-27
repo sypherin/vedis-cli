@@ -72,6 +72,16 @@ Snake_case keys (`timeout_ms`, `fail_mode`, `scan_arguments`, `scan_responses`,
 warning at startup and falls back to `open`. If `enabled: true` but `url` is
 empty the guard stays inert.
 
+The numeric options (`timeoutMs`, `maxScanMs`, `chunkChars`, `chunkOverlap`,
+`threshold`) must resolve to finite numbers: `timeoutMs` and `maxScanMs` > 0,
+`chunkChars` and `chunkOverlap` >= 0 (`chunkChars: 0` is the documented
+chunking-off switch), `threshold` between 0 and 1. A quoted
+numeric string such as `chunk_chars: "2000"` is accepted and converted.
+Anything else — YAML shorthands like `2k` or `10s`, a negative count, a
+threshold above 1 — logs one warning naming the key and the bad value, then
+uses the default, so a typo can never hand the chunker a NaN or a timer a
+string.
+
 `scanResponses: true` puts a network round-trip on the **response** path of
 every `tools/call`, so the tool has already run by the time a block happens —
 that's inherent to response scanning (the tool output is the classic

@@ -114,6 +114,74 @@ async function main() {
     });
   });
 
+  // YAML parses `2k`, `10s`, `2s` as STRINGS. Uvalidated they reach a timer as NaN (every scan
+  // "times out" in ~6ms) or the chunker as garbage (chunkChars "2k" -> one EMPTY chunk: the
+  // classifier never sees the text, every call allowed, no audit event). A numeric string is
+  // converted; anything else warns on stderr naming the key and takes the default.
+  function withStderrCapture(fn: () => void): string[] {
+    const saved = console.error;
+    const lines: string[] = [];
+    console.error = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+      fn();
+    } finally {
+      console.error = saved;
+    }
+    return lines;
+  }
+  function clfYaml(name: string, body: string): string {
+    const p = join(dir, name);
+    writeFileSync(p, `upstream:\n  command: echo\nclassifier:\n${body}`);
+    return p;
+  }
+
+  await t('classifier chunk_chars: 2k warns and falls back to the default 2000', () => {
+    withEnv({}, () => {
+      const p = clfYaml('clf-2k.yaml', '  chunk_chars: 2k\n');
+      let c!: ReturnType<typeof loadConfig>;
+      const lines = withStderrCapture(() => { c = loadConfig(p); });
+      assert.equal(c.classifier?.chunkChars, 2000, 'a YAML string must never reach the chunker');
+      assert.equal(lines.length, 1, 'exactly one warning, got ' + lines.length + ': ' + lines.join(' | '));
+      assert.match(lines[0], /chunk_chars/);
+      assert.match(lines[0], /2k/);
+    });
+  });
+
+  await t('classifier max_scan_ms: 10s warns and falls back to the default 10000', () => {
+    withEnv({}, () => {
+      const p = clfYaml('clf-10s.yaml', '  max_scan_ms: 10s\n');
+      let c!: ReturnType<typeof loadConfig>;
+      const lines = withStderrCapture(() => { c = loadConfig(p); });
+      assert.equal(c.classifier?.maxScanMs, 10000, 'NaN must never reach the scan deadline timer');
+      assert.equal(lines.length, 1, 'exactly one warning, got ' + lines.length + ': ' + lines.join(' | '));
+      assert.match(lines[0], /max_scan_ms/);
+      assert.match(lines[0], /10s/);
+    });
+  });
+
+  await t('classifier threshold: 1.5 warns and falls back to the default 0.5', () => {
+    withEnv({}, () => {
+      const p = clfYaml('clf-thresh.yaml', '  threshold: 1.5\n');
+      let c!: ReturnType<typeof loadConfig>;
+      const lines = withStderrCapture(() => { c = loadConfig(p); });
+      assert.equal(c.classifier?.threshold, 0.5, 'a score can never reach 1.5, so the threshold must not either');
+      assert.equal(lines.length, 1, 'exactly one warning, got ' + lines.length + ': ' + lines.join(' | '));
+      assert.match(lines[0], /threshold/);
+      assert.match(lines[0], /1\.5/);
+    });
+  });
+
+  await t('classifier chunk_chars: the quoted string "2000" converts with no warning', () => {
+    withEnv({}, () => {
+      const p = clfYaml('clf-quoted.yaml', '  chunk_chars: "2000"\n');
+      let c!: ReturnType<typeof loadConfig>;
+      const lines = withStderrCapture(() => { c = loadConfig(p); });
+      assert.equal(c.classifier?.chunkChars, 2000, 'a numeric string is a documented accept-and-convert');
+      assert.equal(typeof c.classifier?.chunkChars, 'number', 'must be a number, not the string "2000"');
+      assert.equal(lines.length, 0, 'no warning for a value that is fine, got: ' + lines.join(' | '));
+    });
+  });
+
   rmSync(dir, { recursive: true, force: true });
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} config tests pass`);

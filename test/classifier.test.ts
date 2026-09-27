@@ -524,6 +524,25 @@ async function main() {
     assert.equal(ev.blocked, true);
   });
 
+  await t('unit maxScanMs clamp: one chunk slower than the deadline is cut at the remaining budget, not timeoutMs', async () => {
+    // The loop check alone cannot bound a SINGLE chunk — only the per-chunk clamp
+    // (min(timeoutMs, remaining budget)) can. Without it this scan returns allow
+    // after ~3000ms (measured); with it, fail_closed at ~500ms.
+    fake.mode = () => ({ status: 200, body: '{"score":0.05}', delayMs: 3000 });
+    const before = fake.postLengths.length;
+    const g = new ClassifierGuard(cfg({
+      url: fake.url, maxScanMs: 500, timeoutMs: 5000, failMode: 'closed',
+    }));
+    const t0 = Date.now();
+    const r = await g.scan('short text', 'request'); // one chunk
+    const elapsed = Date.now() - t0;
+    assert.equal(r.verdict.outcome, 'fail_closed', 'the clamp must trip the deadline inside the single POST');
+    assert.equal(r.blocked, true);
+    assert.match(r.verdict.error!, /timed out/);
+    assert.ok(elapsed < 1500, 'the clamp must cut the POST at the budget, took ' + elapsed + 'ms');
+    assert.equal(fake.postLengths.length - before, 1, 'exactly one POST for a one-chunk text');
+  });
+
   // ---------------- A. unit: classifyForProxy backup catch (897fb9a) ----------------
 
   await t('unit classifyForProxy backup catch: a scan() that throws yields one classifier_error and the failMode verdict', async () => {

@@ -22,6 +22,40 @@ function parseFailMode(raw?: string): 'open' | 'closed' | undefined {
   return v === 'closed' || v === 'open' ? v : undefined;
 }
 
+/**
+ * A numeric classifier option, validated. YAML turns `2k`/`10s`/`2s` into STRINGS, and an
+ * unvalidated string reaches either a timer (NaN → every scan "times out" in ~6ms) or the
+ * chunker (`chunkChars: "2k"` → one EMPTY chunk, so the classifier never sees the text and
+ * every call is allowed with no audit event). A numeric string such as "2000" is accepted
+ * and converted; anything else is one stderr warning naming the key and the bad value,
+ * then the default — the same fail-loud style as the failMode check below.
+ * `wireKey` is the snake_case spelling the operator writes in the YAML file (normalizeKeys
+ * has already rewritten it by the time this runs), so the warning names the key as typed.
+ */
+function checkNum(
+  obj: Record<string, unknown> | undefined,
+  key: string,
+  wireKey: string,
+  def: number,
+  ok: (n: number) => boolean,
+  expect: string,
+): void {
+  if (!obj || obj[key] === undefined || obj[key] === null) return;
+  const raw = obj[key];
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    console.error(`[vedis] Warning: invalid classifier ${wireKey} ${JSON.stringify(raw)}, using ${def}`);
+    obj[key] = def;
+    return;
+  }
+  if (!Number.isFinite(n) || !ok(n)) {
+    console.error(`[vedis] Warning: invalid classifier ${wireKey} ${JSON.stringify(raw)} (expected ${expect}), using ${def}`);
+    obj[key] = def;
+    return;
+  }
+  obj[key] = n;
+}
+
 // A function, not a module-level const. DEFAULT_CONFIG reads process.env, and a const freezes
 // those values at import time, so `VEDIS_AGENT=x vedis proxy` only worked by luck of when the
 // module was first loaded, and a caller that set env after import got a stale shared object.
@@ -183,6 +217,17 @@ function mergeConfig(defaults: VedisConfig, overrides: Partial<VedisConfig>): Ve
     console.error(`[vedis] Warning: invalid classifier failMode "${merged.classifier.failMode}", using "open"`);
     merged.classifier.failMode = 'open';
   }
+  // Numeric classifier options: a bad value must never reach a timer or the chunker (see checkNum).
+  const clf = merged.classifier as unknown as Record<string, unknown> | undefined;
+  const clfDefaults = defaults.classifier as unknown as Record<string, unknown>;
+  const positive = (n: number) => n > 0;
+  checkNum(clf, 'timeoutMs', 'timeout_ms', Number(clfDefaults['timeoutMs']), positive, 'a number > 0');
+  checkNum(clf, 'maxScanMs', 'max_scan_ms', Number(clfDefaults['maxScanMs']), positive, 'a number > 0');
+  // chunkChars: 0 is a documented switch (chunking off, the text goes whole), so >= 0 here;
+  // the classifier's own `<= 0 disables` check is what honours the zero.
+  checkNum(clf, 'chunkChars', 'chunk_chars', Number(clfDefaults['chunkChars']), (n) => n >= 0, 'a number >= 0');
+  checkNum(clf, 'chunkOverlap', 'chunk_overlap', Number(clfDefaults['chunkOverlap']), (n) => n >= 0, 'a number >= 0');
+  checkNum(clf, 'threshold', 'threshold', Number(clfDefaults['threshold']), (n) => n >= 0 && n <= 1, 'a number between 0 and 1');
   if (merged.rateLimit?.requestsPerMinute !== undefined && merged.rateLimit.requestsPerMinute < 0) {
     console.error(`[vedis] Warning: invalid rate limit ${merged.rateLimit.requestsPerMinute}, using 120`);
     merged.rateLimit.requestsPerMinute = 120;
