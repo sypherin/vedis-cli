@@ -28,7 +28,8 @@ Expected response, HTTP 2xx with a JSON body:
 - `score` — number in `[0, 1]`. **Required.** Anything else (string, `NaN`,
   negative, `> 1`, missing) is a *malformed response*, not a zero.
 - `label` — optional string, copied into the audit event when present. A
-  non-string `label` is also treated as malformed.
+  non-string `label` is dropped (the `score` still counts); a longer-than-64-char
+  `label` is truncated to 64 characters before it is echoed anywhere.
 
 Nothing else in the request or response is trusted or used. The proxy never
 sends tool metadata, session ids, or the surrounding conversation — just the
@@ -60,16 +61,44 @@ classifier:
   failMode: open          # open | closed  (anything else is coerced to open)
   scanArguments: true      # scan tools/call arguments (request path)
   scanResponses: false     # scan tools/call results (response path)
+  chunkChars: 2000         # max characters per classifier request (0 disables)
+  chunkOverlap: 200        # characters repeated between consecutive chunks
 ```
 
-Snake_case keys (`timeout_ms`, `fail_mode`, `scan_arguments`, `scan_responses`)
-are accepted too. An invalid `failMode` logs a warning at startup and falls back
-to `open`. If `enabled: true` but `url` is empty the guard stays inert.
+Snake_case keys (`timeout_ms`, `fail_mode`, `scan_arguments`, `scan_responses`,
+`chunk_chars`, `chunk_overlap`) are accepted too. An invalid `failMode` logs a
+warning at startup and falls back to `open`. If `enabled: true` but `url` is
+empty the guard stays inert.
 
 `scanResponses: true` puts a network round-trip on the **response** path of
 every `tools/call`, so the tool has already run by the time a block happens —
 that's inherent to response scanning (the tool output is the classic
 indirect-injection vector). Run the classifier on the same host or LAN.
+
+## Chunking long texts
+
+A text longer than `chunkChars` is not sent whole. Small injection classifiers
+typically look at only the beginning of their input, so an injection buried in
+a long tool response would be missed; instead of trusting the service to
+truncate honestly, the proxy splits the text and scans the pieces itself:
+
+- Windows of `chunkChars` characters, advancing by `chunkChars − chunkOverlap`
+  so nothing at a boundary is lost to truncation (`chunkOverlap` is clamped
+  below `chunkChars`).
+- Chunks are scanned **sequentially**, and the scan **stops at the first chunk
+  whose score reaches `threshold`** — later chunks are not requested.
+- The effective score is the maximum over the chunks actually scanned; the
+  audit hit records that chunk's score and label.
+- A failure (timeout, unreachable, malformed answer) in any chunk aborts the
+  scan immediately and produces exactly **one** `classifier_error` /
+  `classifier_timeout` audit event for the whole scan, not one per chunk.
+- `chunkChars: 0` disables chunking — the text goes out in one request,
+  whatever its length.
+
+Each chunk is a separate `POST` on the wire, so a long response costs one
+round-trip per window up to the first hit. With the defaults (2000/200) a
+10,000-character text is at most six requests; set `chunkChars` to what your
+own classifier service handles well.
 
 ## Audit events
 

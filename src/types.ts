@@ -147,6 +147,11 @@ export interface ClassifierConfig {
   failMode?: 'open' | 'closed';
   scanArguments?: boolean;
   scanResponses?: boolean;
+  /** Max characters per classifier request; longer texts are split into chunks.
+   * Default 2000; 0 or less disables chunking (whole text in one POST). */
+  chunkChars?: number;
+  /** Characters repeated between consecutive chunks. Default 200. */
+  chunkOverlap?: number;
 }
 
 export interface UpstreamConfig {

@@ -14,12 +14,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
-import { ClassifierGuard, parseClassifierBody } from '../src/middleware/classifier.js';
+import { ClassifierGuard, parseClassifierBody, splitForChunking } from '../src/middleware/classifier.js';
 import type { AuditEntry } from '../src/types.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,6 +42,8 @@ class FakeClassifier {
   server: http.Server;
   port = 0;
   requests: Array<{ text: string; headers: http.IncomingHttpHeaders }> = [];
+  /** Character length of every POST body received — the chunking tests assert on this. */
+  postLengths: number[] = [];
   mode: (body: any) => { status: number; body: string; delayMs?: number } = () => ({ status: 200, body: '{"score":0.05}' });
 
   constructor() {
@@ -52,6 +54,7 @@ class FakeClassifier {
         let body: any = {};
         try { body = JSON.parse(raw); } catch { body = { __badRequest: raw }; }
         this.requests.push({ text: String(body.text ?? ''), headers: req.headers });
+        this.postLengths.push(String(body.text ?? '').length);
         const r = this.mode(body);
         const send = () => {
           res.writeHead(r.status, { 'content-type': 'application/json' });
@@ -121,9 +124,9 @@ async function portFree(port: number): Promise<boolean> {
 
 let proxy: ChildProcess;
 let proxyLog = '';
-async function startProxy(cfgPath: string, port: number): Promise<void> {
+async function startProxy(cfgPath: string, port: number, env: Record<string, string> = {}): Promise<void> {
   proxy = spawn('npx', ['tsx', join(ROOT, 'src', 'cli.ts'), 'serve', '-c', cfgPath, '-p', String(port)], {
-    cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: ROOT, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   proxy.stderr!.on('data', (c: Buffer) => { proxyLog += c.toString(); });
   proxy.stdout!.on('data', (c: Buffer) => { proxyLog += c.toString(); });
@@ -193,12 +196,20 @@ async function drive(port: number, msg: Record<string, unknown>): Promise<any> {
 const driveCall = (port: number, id: number, tool: string, args: unknown) =>
   drive(port, { id, method: 'tools/call', params: { name: tool, arguments: args } });
 
-function writeCfg(port: number, classifierYaml: string[]): void {
+/** Ask the fake upstream's echo_chunk tool to return this exact text (see the chunking e2e below).
+ *  The proxy spawns the upstream, so the text travels through VEDIS_FAKE_CHUNK_FILE, which
+ *  startProxy's env forwards. */
+const driveEchoChunk = (port: number, id: number) =>
+  drive(port, { id, method: 'tools/call', params: { name: 'echo_chunk', arguments: {} } });
+
+function writeCfg(port: number, classifierYaml: string[], env: Record<string, string> = {}): void {
   writeFileSync(join(TMP, 'cfg.yaml'), [
     'agent: classifier-test-agent',
     'upstream:',
     '  command: npx',
     `  args: ["tsx", "${join(ROOT, 'test', 'pinning-upstream.ts')}"]`,
+    '  env:',
+    ...Object.entries(env).map(([k, v]) => `    ${k}: "${v}"`),
     'scanner:',
     '  enabled: false',
     'filter:',
@@ -234,10 +245,27 @@ async function main() {
     for (const bad of [
       'not json', '', '{"score":"0.5"}', '{"score":1.5}', '{"score":-0.1}',
       '{"score":null}', '{}', '{"score":NaN}', '[]', '"a string"', 'null',
-      '{"score":0.5,"label":42}',
     ]) {
       assert.equal(parseClassifierBody(bad), null, 'must reject: ' + bad);
     }
+    // a non-string label is dropped, not malformed: the score still counts
+    assert.deepEqual(parseClassifierBody('{"score":0.5,"label":42}'), { score: 0.5, label: undefined });
+  });
+
+  await t('parseClassifierBody: non-string label dropped; string label truncated to 64 chars', () => {
+    for (const label of ['42', 'true', 'null', '{"k":1}', '[1,2]']) {
+      assert.deepEqual(
+        parseClassifierBody(`{"score":0.5,"label":${label}}`),
+        { score: 0.5, label: undefined },
+        'non-string label must be dropped: ' + label,
+      );
+    }
+    const long = parseClassifierBody(`{"score":0.5,"label":"${'x'.repeat(500)}"}`);
+    assert.equal(long?.label?.length, 64);
+    assert.equal(long?.label, 'x'.repeat(64));
+    // exactly 64 stays intact
+    const exact = parseClassifierBody(`{"score":0.5,"label":"${'y'.repeat(64)}"}`);
+    assert.equal(exact?.label, 'y'.repeat(64));
   });
 
   // ---------------- A. unit: ClassifierGuard against the fake service ----------------
@@ -523,6 +551,117 @@ async function main() {
     assert.equal(ev[1].blocked, true);
   });
 
+  await stopProxy();
+
+  // ---------------- B2. e2e: chunking long texts (chunk_chars / chunk_overlap) ----------------
+
+  // A truncating classifier stand-in: like a small injection classifier with a fixed
+  // input window, it only ever looks at the first 2,000 characters of each POST.
+  const TRUNC = 2000;
+  const TRIGGER = 'ZQTRIGGER';
+  const LONG = 'x'.repeat(9500) + TRIGGER + 'y'.repeat(491); // 10,000 chars, trigger in the last 500
+  const chunkCfg = (port: number, extra: string[], timeoutMs = 3000) => [
+    'classifier:',
+    '  enabled: true',
+    `  url: "${fake.url}"`,
+    '  threshold: 0.7',
+    '  fail_mode: open',
+    '  scan_arguments: false',
+    '  scan_responses: true',
+    `  timeout_ms: ${timeoutMs}`,
+    ...extra,
+  ];
+
+  const chunkEnv = { VEDIS_FAKE_CHUNK_FILE: join(TMP, 'chunk-src.txt') };
+  auditPath = join(TMP, 'audit-chunk.jsonl');
+  const portK = await freePort();
+  writeCfg(portK, chunkCfg(portK, ['  chunk_chars: 2000', '  chunk_overlap: 200']), chunkEnv);
+  await startProxy(join(TMP, 'cfg.yaml'), portK);
+
+  await t('unit splitForChunking: windows advance by chunk-overlap and cover the tail', () => {
+    assert.deepEqual(splitForChunking('abcdef', 0, 2), ['abcdef'], 'chunkChars <= 0 disables chunking');
+    assert.deepEqual(splitForChunking('abcdef', 10, 2), ['abcdef'], 'a text that fits stays one chunk');
+    const parts = splitForChunking('a'.repeat(10_000), 2000, 200);
+    assert.equal(parts.length, 6, 'step 1800 needs 6 windows to cover 10k, got ' + parts.length);
+    assert.ok(parts.every((c) => c.length <= 2000), 'no window may exceed chunk_chars');
+    assert.equal(parts[0].length, 2000);
+    assert.equal(parts[1].length, 2000);
+    assert.equal(parts[5].length, 1000, 'the last window is the remainder');
+    assert.equal(parts.at(-1)!.endsWith('a'.repeat(1000)), true, 'the final chunk must reach the end of the text');
+    // consecutive windows overlap by exactly chunk_overlap characters
+    assert.equal(parts[0].slice(-200), parts[1].slice(0, 200));
+    assert.equal(parts[1].slice(-200), parts[2].slice(0, 200));
+    // overlap 10 on chunk_chars 3 clamps to 2 -> step 1 -> windows at 0,1,2,3,4,5 = 6
+    assert.equal(splitForChunking('abcdefgh', 3, 10).length, 6, 'overlap is clamped below chunk_chars');
+  });
+
+  await t('e2e chunking: trigger in the last 500 chars of a 10k response is a hit despite a truncating classifier', async () => {
+    writeFileSync(join(TMP, 'chunk-src.txt'), LONG);
+    fake.mode = (b) => ({
+      status: 200,
+      body: String(b.text ?? '').slice(0, TRUNC).includes(TRIGGER)
+        ? '{"score":0.93,"label":"injection"}'
+        : '{"score":0.02}',
+    });
+    const before = fake.postLengths.length;
+    const resp = await driveEchoChunk(portK, 1);
+    assert.equal(resp.error?.code, -32006, JSON.stringify(resp).slice(0, 300));
+    assert.match(resp.error.message, /classifier score 0\.93/);
+    const ev = clsEvents('classifier_hit').filter((e) => e.direction === 'response');
+    assert.equal(ev.length, 1, 'expected one response classifier_hit, got ' + ev.length);
+    const posts = fake.postLengths.slice(before);
+    assert.equal(posts.length, 6, 'the 10k response must be scanned as all six chunks, got ' + posts.length);
+    assert.ok(posts.every((n) => n <= TRUNC), 'every POST must fit the 2000-char classifier window');
+    assert.equal(posts.at(-1), LONG.length - 5 * 1800, 'the last chunk must be the 1000-char tail');
+  });
+
+  await stopProxy();
+
+  // Fresh audit path and a fresh port: reusing portK right after stopProxy races the socket release.
+  auditPath = join(TMP, 'audit-nochunk.jsonl');
+  const portN = await freePort();
+  writeCfg(portN, chunkCfg(portN, ['  chunk_chars: 0']), chunkEnv);
+  await startProxy(join(TMP, 'cfg.yaml'), portN);
+
+  await t('e2e chunking off (chunk_chars: 0): the same 10k response passes a truncating classifier unhit', async () => {
+    writeFileSync(join(TMP, 'chunk-src.txt'), LONG);
+    fake.mode = (b) => ({
+      status: 200,
+      body: String(b.text ?? '').slice(0, TRUNC).includes(TRIGGER)
+        ? '{"score":0.93,"label":"injection"}'
+        : '{"score":0.02}',
+    });
+    const before = fake.postLengths.length;
+    const resp = await driveEchoChunk(portN, 1);
+    assert.equal(resp.error, undefined, JSON.stringify(resp).slice(0, 300));
+    const posts = fake.postLengths.slice(before);
+    assert.equal(posts.length, 1, 'chunking off must send the whole response in one POST, got ' + posts.length);
+    assert.equal(posts[0], LONG.length, 'the single POST must carry all 10,000 chars');
+    assert.equal(clsEvents('classifier_hit').filter((e) => e.direction === 'response').length, 0,
+      'the no-chunk run must add no response hit');
+  });
+
+  await stopProxy();
+
+  auditPath = join(TMP, 'audit-chunk-fail.jsonl');
+  const portF = await freePort();
+  writeCfg(portF, chunkCfg(portF, ['  chunk_chars: 2000', '  chunk_overlap: 200'], 250), chunkEnv);
+  await startProxy(join(TMP, 'cfg.yaml'), portF);
+
+  await t('e2e chunk failure aborts the scan: exactly one failure event for a six-chunk text', async () => {
+    writeFileSync(join(TMP, 'chunk-src.txt'), LONG);
+    fake.mode = () => ({ status: 200, body: '{"score":0.01}', delayMs: 900 });
+    const before = fake.postLengths.length;
+    const resp = await driveEchoChunk(portF, 1);
+    assert.equal(resp.error, undefined, 'failMode=open must let the call through');
+    assert.equal(resp.result.content[0].text, LONG);
+    const ev = clsEvents('classifier_timeout');
+    assert.equal(ev.length, 1, 'a six-chunk scan that fails must emit exactly one timeout event, got ' + ev.length);
+    const posts = fake.postLengths.slice(before);
+    assert.equal(posts.length, 1, 'the scan must stop at the first failed chunk, got ' + posts.length + ' POSTs');
+  });
+
+  auditPath = join(TMP, 'audit-main.jsonl');
   await stopProxy();
 
   await t('e2e: the scanned text never appears in the classifier audit events', () => {

@@ -17,7 +17,7 @@ import { RateLimiter } from '../middleware/rate-limiter.js';
 import { BrainClient } from '../middleware/brain.js';
 import { PinStore, serverKeyFor } from '../middleware/pinning.js';
 import { CanaryGuard } from '../middleware/canary.js';
-import { ClassifierGuard } from '../middleware/classifier.js';
+import { ClassifierGuard, classifyForProxy } from '../middleware/classifier.js';
 import { Forwarder } from './forwarder.js';
 import { buildCallEvent, type EventSeed } from './ingest-record.js';
 import { getDashboardHTML } from '../dashboard.js';
@@ -543,36 +543,27 @@ export class SSEServer {
         // 0c. Remote injection classifier (§F3). A hit is handled exactly like a
         // scanner hit; an unreachable classifier follows failMode and is always audited.
         if (this.classifier.active && this.classifier.scanArguments) {
-          const cls = await this.classifier.scan(JSON.stringify(params?.arguments ?? {}), 'request');
-          if (cls.verdict.outcome === 'hit') {
+          const cls = await classifyForProxy(
+            this.classifier, JSON.stringify(params?.arguments ?? {}), 'request',
+            toolName, req.method, { log: (e) => this.trackAudit(e) },
+          );
+          if (cls.blocked) {
             console.error(chalk.red(`[vedis] Classifier: ${cls.reason}`));
-            this.trackAudit(ClassifierGuard.hitEntry(cls.verdict, toolName, req.method));
-            const score = cls.verdict.score ?? 0;
-            this.emitCall(session, {
-              tool: toolName ?? '',
-              args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
-              verdict: 'deny',
-              reason: cls.reason,
-              policyHits: ['classifier'],
-              injectionScore: score,
-              injectionTier: this.tierForScore(score),
-              latencyMs: Date.now() - startTime,
-            });
+            if (cls.score > 0) {
+              this.emitCall(session, {
+                tool: toolName ?? '',
+                args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+                verdict: 'deny',
+                reason: cls.reason,
+                policyHits: ['classifier'],
+                injectionScore: cls.score,
+                injectionTier: this.tierForScore(cls.score),
+                latencyMs: Date.now() - startTime,
+              });
+            }
             this.sendSSEError(session, req, -32006, `Vedis classifier: ${cls.reason}`);
             this.endPost(res);
             return;
-          }
-          if (cls.verdict.outcome === 'fail_open' || cls.verdict.outcome === 'fail_closed') {
-            this.trackAudit(ClassifierGuard.auditEntry(
-              cls.verdict, toolName, req.method,
-              this.config.classifier?.failMode === 'closed' ? 'closed' : 'open',
-            ));
-            if (cls.blocked) {
-              console.error(chalk.red(`[vedis] Classifier: ${cls.reason}`));
-              this.sendSSEError(session, req, -32006, `Vedis classifier: ${cls.reason}`);
-              this.endPost(res);
-              return;
-            }
           }
         }
 
@@ -799,26 +790,16 @@ export class SSEServer {
           if (this.classifier.active && this.classifier.scanResponses) {
             const responseText = responseTextOf(resp.result) ?? '';
             if (responseText.length > 0) {
-              const cls = await this.classifier.scan(responseText, 'response');
-              if (cls.verdict.outcome === 'hit') {
+              const cls = await classifyForProxy(
+                this.classifier, responseText, 'response',
+                pending.tool, pending.method, { log: (e) => this.trackAudit(e) },
+              );
+              if (cls.blocked) {
                 console.error(chalk.red(`[vedis] Classifier blocked response: ${cls.reason}`));
-                this.trackAudit(ClassifierGuard.hitEntry(cls.verdict, pending.tool, pending.method));
                 delete (resp as { result?: unknown }).result;
                 resp.error = { code: -32006, message: `Vedis classifier: ${cls.reason}` };
                 classifierBlocked = true;
                 classifierReason = cls.reason;
-              } else if (cls.verdict.outcome === 'fail_open' || cls.verdict.outcome === 'fail_closed') {
-                this.trackAudit(ClassifierGuard.auditEntry(
-                  cls.verdict, pending.tool, pending.method,
-                  this.config.classifier?.failMode === 'closed' ? 'closed' : 'open',
-                ));
-                if (cls.blocked) {
-                  console.error(chalk.red(`[vedis] Classifier blocked response: ${cls.reason}`));
-                  delete (resp as { result?: unknown }).result;
-                  resp.error = { code: -32006, message: `Vedis classifier: ${cls.reason}` };
-                  classifierBlocked = true;
-                  classifierReason = cls.reason;
-                }
               }
             }
           }

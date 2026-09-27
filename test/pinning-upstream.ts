@@ -33,7 +33,14 @@ rl.on('line', (line) => {
   } else if (m.method === 'tools/list') {
     emit({ jsonrpc: '2.0', id: m.id, result: { tools: tools() } });
   } else if (m.method === 'tools/call') {
-    emit({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: `ok ${m.params?.name}` }] } });
+    if (m.params?.name === 'echo_chunk') {
+      // Classifier chunking test: reply with the file named by VEDIS_FAKE_CHUNK_FILE.
+      let text = '';
+      try { text = readFileSync(process.env.VEDIS_FAKE_CHUNK_FILE ?? '', 'utf8'); } catch { text = ''; }
+      emit({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text }] } });
+    } else {
+      emit({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: `ok ${m.params?.name}` }] } });
+    }
   } else if (m.id !== undefined) {
     send({ jsonrpc: '2.0', id: m.id, result: {} });
   }
