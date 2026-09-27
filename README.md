@@ -44,6 +44,25 @@ brain:
 `all` (every call + response), `flagged` (only what local rules flag),
 `external` (tool responses carrying untrusted content — **default**, best balance).
 
+### Fail-closed policy enforcement
+
+By default a tool call is allowed through when the policy engine itself cannot
+evaluate it (a malformed rule, an argument shape it can't process). Set
+`failMode: closed` to deny instead — for a deny-by-default deployment:
+
+```yaml
+policy:
+  failMode: closed        # or env VEDIS_FAIL_MODE=closed; the file wins
+  tools:
+    denied:
+      - rm_*
+```
+
+An unrecognised value falls back to `open`, so a typo in the env var can't
+silently flip a permissive deployment into deny-by-default. This governs the
+policy engine only — the telemetry forwarder always fails open and never gates
+a call.
+
 ## Use
 
 ```
