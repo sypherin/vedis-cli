@@ -85,6 +85,58 @@ class FakeClassifier {
   }
 }
 
+/**
+ * A classifier that sends 200 headers with a `content-length` it never satisfies,
+ * then either never finishes writing (stall) or destroys the socket mid-body
+ * (reset). `http.ServerResponse.end()` cannot express either, so this is a raw
+ * socket server. The body-read failure must land in the same failMode path as a
+ * rejected fetch — at cf57ce4 it escaped `scan()` as an unhandled rejection and
+ * killed the proxy process.
+ */
+class MidBodyClassifier {
+  server: net.Server;
+  port = 0;
+  constructor(private readonly behaviour: 'stall' | 'reset') {}
+
+  start(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.server = net.createServer((sock) => {
+        let answered = false;
+        const answer = () => {
+          if (answered || sock.destroyed) return;
+          answered = true;
+          sock.write('HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{"score":0.');
+          if (this.behaviour === 'reset') setTimeout(() => sock.destroy(), 50);
+        };
+        // Answer once the whole POST (headers + body) has arrived. TCP may split it
+        // across segments, so also answer shortly after the first bytes — the
+        // request is tiny and always lands within that window.
+        sock.on('data', (buf: Buffer) => {
+          if (buf.includes(Buffer.from('\r\n\r\n'))) answer();
+          else if (!answered) setTimeout(answer, 30);
+        });
+        sock.on('error', () => {});
+      });
+      this.server.once('error', reject);
+      this.server.listen(0, '127.0.0.1', () => {
+        this.port = (this.server.address() as { port: number }).port;
+        resolve();
+      });
+    });
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.port}/classify`;
+  }
+
+  close(): Promise<void> {
+    return new Promise((resolve) => {
+      this.server.closeAllConnections?.();
+      this.server.close(() => resolve());
+    });
+  }
+}
+
 const cfg = (over: Record<string, unknown> = {}) => ({
   enabled: true,
   url: 'http://127.0.0.1:9/classify',
@@ -327,6 +379,44 @@ async function main() {
     const b = await closed.scan('x', 'request');
     assert.equal(b.verdict.outcome, 'fail_closed');
     assert.equal(b.blocked, true);
+  });
+
+  await t('unit mid-body stall: scan resolves with a timeout verdict, never rejects', async () => {
+    const mid = new MidBodyClassifier('stall');
+    await mid.start();
+    try {
+      const open = new ClassifierGuard(cfg({ url: mid.url, timeoutMs: 250, failMode: 'open' }));
+      const closed = new ClassifierGuard(cfg({ url: mid.url, timeoutMs: 250, failMode: 'closed' }));
+      const a = await open.scan('x', 'request');
+      assert.equal(a.verdict.outcome, 'fail_open');
+      assert.equal(a.blocked, false);
+      assert.match(a.verdict.error!, /timed out after 250ms/);
+      const b = await closed.scan('x', 'request');
+      assert.equal(b.verdict.outcome, 'fail_closed');
+      assert.equal(b.blocked, true);
+      assert.match(b.verdict.error!, /timed out/);
+    } finally {
+      await mid.close();
+    }
+  });
+
+  await t('unit mid-body reset: scan resolves with an unreachable verdict, never rejects', async () => {
+    const mid = new MidBodyClassifier('reset');
+    await mid.start();
+    try {
+      const open = new ClassifierGuard(cfg({ url: mid.url, timeoutMs: 1000, failMode: 'open' }));
+      const closed = new ClassifierGuard(cfg({ url: mid.url, timeoutMs: 1000, failMode: 'closed' }));
+      const a = await open.scan('x', 'request');
+      assert.equal(a.verdict.outcome, 'fail_open');
+      assert.equal(a.blocked, false);
+      assert.match(a.verdict.error!, /unreachable/);
+      const b = await closed.scan('x', 'request');
+      assert.equal(b.verdict.outcome, 'fail_closed');
+      assert.equal(b.blocked, true);
+      assert.match(b.verdict.error!, /unreachable/);
+    } finally {
+      await mid.close();
+    }
   });
 
   await t('unit HTTP error and malformed body: both are failures, never a thrown exception', async () => {
@@ -663,6 +753,56 @@ async function main() {
 
   auditPath = join(TMP, 'audit-main.jsonl');
   await stopProxy();
+
+  // ---- F3 regression: a classifier that dies mid-body must not kill the proxy ----
+  // The proxy talks to this raw-socket classifier over HTTP, so it runs in-process
+  // here while `vedis serve` is a child process; if the body-read failure escapes
+  // scan() as an unhandled rejection, THIS test process dies with exit code 1
+  // (measured at cf57ce4) instead of reaching the assertions.
+  for (const mode of ['open', 'closed'] as const) {
+    const mid = new MidBodyClassifier('stall');
+    await mid.start();
+    auditPath = join(TMP, `audit-midbody-${mode}.jsonl`);
+    const midPort = await freePort();
+    writeFileSync(join(TMP, 'chunk-src.txt'), 'mid-body probe');
+    writeCfg(midPort, [
+      'classifier:',
+      '  enabled: true',
+      `  url: "${mid.url}"`,
+      '  threshold: 0.7',
+      `  fail_mode: ${mode}`,
+      '  scan_responses: true',
+      '  timeout_ms: 400',
+    ], { VEDIS_FAKE_CHUNK_FILE: join(TMP, 'chunk-src.txt') });
+    await startProxy(join(TMP, 'cfg.yaml'), midPort);
+
+    await t(`e2e mid-body stall failMode=${mode}: proxy stays up and the verdict follows failMode`, async () => {
+      const resp = await driveEchoChunk(midPort, 1);
+      if (mode === 'closed') {
+        assert.equal(resp.error?.code, -32006, JSON.stringify(resp).slice(0, 300));
+        // closed refuses on the REQUEST scan, so the response scan never happens.
+        const ev = clsEvents('classifier_timeout');
+        assert.equal(ev.length, 1, 'expected exactly one classifier_timeout, got ' + ev.length);
+        assert.equal(ev[0].direction, 'request');
+        assert.equal(ev[0].blocked, true);
+      } else {
+        assert.equal(resp.error, undefined, 'failMode=open must let the call through');
+        assert.equal(resp.result.content[0].text, 'mid-body probe');
+        // open lets the call proceed, so BOTH scans (request + response) run and
+        // each fails exactly once — one event per scan, never one per chunk.
+        const ev = clsEvents('classifier_timeout');
+        assert.equal(ev.length, 2, 'expected one classifier_timeout per scan (request+response), got ' + ev.length);
+        assert.equal(ev.filter((e) => e.direction === 'request').length, 1);
+        assert.equal(ev.filter((e) => e.direction === 'response').length, 1);
+        assert.ok(ev.every((e) => e.blocked === false));
+      }
+      assert.equal(proxy.exitCode, null, 'the proxy process must still be running');
+    });
+
+    await stopProxy();
+    await mid.close();
+  }
+  auditPath = join(TMP, 'audit-main.jsonl');
 
   await t('e2e: the scanned text never appears in the classifier audit events', () => {
     const raw = auditRaw();

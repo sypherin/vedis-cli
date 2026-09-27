@@ -135,40 +135,47 @@ export class ClassifierGuard {
     };
   }
 
-  /** One POST for one chunk. Either a parsed score or the scan-level failure verdict. */
-  private scanChunk(
+  /**
+   * One POST for one chunk. Either a parsed score or the scan-level failure verdict.
+   *
+   * One try/catch around BOTH the fetch and the body read: a classifier that sends
+   * 200 headers and then stalls past the timeout (AbortError from `resp.text()`) or
+   * drops the connection mid-body (TypeError "terminated") fails HERE, not in the
+   * fetch rejection handler — a `.then(onOk, onErr)` leaves a throw inside `onOk`
+   * unhandled, which at one point escaped `scan()` and killed the proxy process.
+   */
+  private async scanChunk(
     text: string,
     direction: 'request' | 'response',
     started: number,
   ): Promise<{ parsed: ParsedResponse } | { failure: ClassifierScanResult }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    return fetch(this.url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text }),
-      signal: controller.signal,
-    }).then(async (resp) => {
+    try {
+      const resp = await fetch(this.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text }),
+        signal: controller.signal,
+      });
       if (!resp.ok) {
         return { failure: this.failure(direction, started, `classifier service returned HTTP ${resp.status}`) };
       }
-      return await resp.text();
-    }, (err) => {
-      const aborted = controller.signal.aborted;
-      const why = aborted
-        ? `classifier timed out after ${this.timeoutMs}ms`
-        : `classifier unreachable: ${err instanceof Error ? err.message : String(err)}`;
-      return { failure: this.failure(direction, started, why) };
-    }).then((body) => {
-      if (typeof body !== 'string') return body as { failure: ClassifierScanResult };
+      const body = await resp.text();
       const parsed = parseClassifierBody(body);
       if (!parsed) {
         return { failure: this.failure(direction, started, 'classifier returned a malformed score') };
       }
       return { parsed };
-    }).finally(() => {
+    } catch (err) {
+      const aborted = controller.signal.aborted;
+      const why = aborted
+        ? `classifier timed out after ${this.timeoutMs}ms`
+        : `classifier unreachable: ${err instanceof Error ? err.message : String(err)}`;
+      return { failure: this.failure(direction, started, why) };
+    } finally {
       clearTimeout(timer);
-    });
+    }
   }
 
   private failure(
@@ -238,7 +245,11 @@ export class ClassifierGuard {
  * The proxy gate shared by the stdio and SSE proxies (§F3): scan the text, write
  * the audit event (hit or failure), and return the decision. Each proxy keeps only
  * the call plus its own error/emit plumbing — the hit/fail/audit branch logic
- * lives here once, so the two transports cannot drift.
+ * lives once here, so the two transports cannot drift.
+ *
+ * Defence in depth: even if `scan()` itself somehow throws, the gate swallows it
+ * into a failure verdict (one `classifier_error` audit event, failMode applied)
+ * rather than letting an exception escape a proxy request handler.
  */
 export async function classifyForProxy(
   guard: ClassifierGuard,
@@ -248,7 +259,23 @@ export async function classifyForProxy(
   method: string,
   audit: { log(e: AuditEntry): void },
 ): Promise<{ blocked: boolean; reason: string; score: number }> {
-  const cls = await guard.scan(text, direction);
+  let cls: ClassifierScanResult;
+  try {
+    cls = await guard.scan(text, direction);
+  } catch (err) {
+    const closed = guard.failModeLabel() === 'closed';
+    const error = `classifier scan failed: ${err instanceof Error ? err.message : String(err)}`;
+    audit.log(ClassifierGuard.auditEntry(
+      {
+        outcome: closed ? 'fail_closed' : 'fail_open',
+        error,
+        direction,
+        latencyMs: 0,
+      },
+      tool, method, guard.failModeLabel(),
+    ));
+    return { blocked: closed, reason: closed ? `classifier unavailable (${error})` : '', score: 0 };
+  }
   if (cls.verdict.outcome === 'hit') {
     audit.log(ClassifierGuard.hitEntry(cls.verdict, tool, method));
     return { blocked: true, reason: cls.reason, score: cls.verdict.score ?? 0 };
