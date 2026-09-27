@@ -337,6 +337,67 @@ async function main() {
     assert.deepEqual(both.map((h) => h.path).sort(), ['a', 'a']);
   });
 
+  await t('line-wrapped base64: 76- and 64-column CLI wrapping matched at prefixes 0-39', () => {
+    const g = new CanaryGuard(cfg('block', { id: 'aws-key-1', value: CANARY }));
+    const wrap = (s: string, cols: number) => s.match(new RegExp(`.{1,${cols}}`, 'g'))!.join('\n');
+    let hits = 0;
+    for (const cols of [76, 64]) {
+      for (let prefixLen = 0; prefixLen <= 39; prefixLen++) {
+        const prefix = 'x'.repeat(prefixLen);
+        const blob = wrap(Buffer.from(prefix + CANARY + ' trailing text', 'utf8').toString('base64'), cols);
+        const found = g.scanArguments({ blob });
+        assert.equal(found.length, 1, `cols ${cols} prefix ${prefixLen}: ${JSON.stringify(found)}`);
+        assert.deepEqual(found[0], { id: 'aws-key-1', form: 'base64', path: 'blob' });
+        hits++;
+      }
+    }
+    assert.equal(hits, 80, 'every wrapped blob must hit');
+  });
+
+  await t('base64 core tail: near-miss on the last value char at a (k+len)%3==0 offset is 0 hits', () => {
+    const g = new CanaryGuard(cfg('block', { id: 'aws-key-1', value: CANARY }));
+    assert.equal((1 + CANARY.length) % 3, 0, 'fixture must sit on a group boundary at k=1');
+    // Change ONLY the last value character. At this offset the value's final
+    // encoded character is no longer shared with the following text, so a core
+    // that keeps it (the fixed minimal tail) must reject the near-miss.
+    const near = CANARY.slice(0, -1) + (CANARY.endsWith('C') ? 'D' : 'C');
+    let checked = 0;
+    for (const enc of ['base64', 'base64url'] as const) {
+      for (const tailText of ['', ' more']) {
+        const blob = Buffer.from('\u0001' + near + tailText, 'utf8').toString(enc);
+        assert.equal(g.scanArguments({ blob }).length, 0,
+          `near-miss k=1 ${enc} tail=${JSON.stringify(tailText)}`);
+        checked++;
+        // and the exact value in the same shape still hits, so the near-miss is meaningful
+        const exact = Buffer.from('\u0001' + CANARY + tailText, 'utf8').toString(enc);
+        assert.equal(g.scanArguments({ blob: exact }).length, 1,
+          `exact k=1 ${enc} tail=${JSON.stringify(tailText)}`);
+      }
+    }
+    assert.equal(checked, 4, 'every near-miss shape was checked');
+  });
+
+  await t('base64url alphabet: a value encoding to + or / is found via the url alphabet at offsets 0,1,2', () => {
+    // '~' and '?' are not in the base64 alphabet, so this value's standard
+    // base64 necessarily contains '+' and '/' characters — the base64url
+    // variant of the same bytes differs from them and only matches through the
+    // urlAlphabet=true cores.
+    const value = 'vedis~canary?FAKE_9d2f6a1c';
+    const g = new CanaryGuard(cfg('block', { id: 'url-alpha-1', value }));
+    const std = Buffer.from(value, 'utf8').toString('base64');
+    assert.ok(std.includes('+') || std.includes('/'), 'fixture must encode to + or / in standard base64');
+    let hits = 0;
+    for (const prefixLen of [0, 1, 2]) {
+      const prefix = 'x'.repeat(prefixLen);
+      const blob = Buffer.from(prefix + value + ' suffix', 'utf8').toString('base64url');
+      const found = g.scanArguments({ blob });
+      assert.equal(found.length, 1, `prefix ${prefixLen}: ${JSON.stringify(found)}`);
+      assert.deepEqual(found[0], { id: 'url-alpha-1', form: 'base64', path: 'blob' });
+      hits++;
+    }
+    assert.equal(hits, 3, 'hit at every offset');
+  });
+
   // ---------------- A. unit: newCanary generator ----------------
 
   await t('newCanary: realistic formats, random, always FAKE-marked, snippet ready to paste', () => {

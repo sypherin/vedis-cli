@@ -41,12 +41,13 @@ interface Variant {
  * follows — what remains is fully determined by the value alone, so it matches
  * at ANY offset. (k = 0 yields the plain base64 of the value.)
  *
- * The dropped tail must cover every character a following byte can influence.
- * With `pad + value` encoded unpadded, the last character holds
- * `(k + value.length) % 3 || 3` value bytes and a following byte shares it, so
- * drop that many characters (1, 2, or 3). Dropping one fewer lets a near-miss
- * value (last character changed) still match the needle. The padding `=`
- * characters are not part of that count, so they are stripped before slicing.
+ * The dropped tail must cover exactly the characters a following byte can
+ * influence. With `pad + value` encoded unpadded, the last character depends on
+ * a following byte only when `(k + value.length) % 3` is 1 or 2 — that character
+ * is shared with whatever comes next, so drop exactly one. When the remainder is
+ * 0 the value ends on a group boundary and nothing needs dropping. The padding
+ * `=` characters are not part of that count, so they are stripped before
+ * slicing.
  */
 function b64OffsetCores(value: string, urlAlphabet: boolean): string[] {
   const buf = Buffer.from(value, 'utf-8');
@@ -56,7 +57,7 @@ function b64OffsetCores(value: string, urlAlphabet: boolean): string[] {
       .toString(urlAlphabet ? 'base64url' : 'base64')
       .replace(/=+$/, '');
     const head = Math.ceil((k * 4) / 3);
-    const tail = ((k + buf.length) % 3) || 3;
+    const tail = (k + buf.length) % 3 === 0 ? 0 : 1;
     const core = enc.slice(head, enc.length - tail);
     if (core.length > 0) cores.push(core);
   }
@@ -118,7 +119,9 @@ export class CanaryGuard {
   }
 
   /** Deep-scan tool-call arguments for every canary value (plain / URL-encoded /
-   * base64 at any offset / hex). */
+   * base64 at any offset / hex). A leaf containing whitespace is additionally
+   * tested with all whitespace removed, for the base64/hex forms only — the
+   * `base64` CLI wraps at 76 columns and `openssl base64` at 64. */
   scanArguments(args: unknown): CanaryHit[] {
     if (this.tokens.length === 0) return [];
     const leaves: Array<{ path: string; text: string }> = [];
@@ -128,8 +131,13 @@ export class CanaryGuard {
     const formRank: Record<CanaryHit['form'], number> = { plain: 3, url: 2, base64: 1, hex: 1 };
     for (const token of this.tokens) {
       for (const leaf of leaves) {
+        const unwrapped = /\s/.test(leaf.text) ? leaf.text.replace(/\s+/g, '') : null;
         for (const v of token.variants) {
-          if (!leaf.text.includes(v.needle)) continue;
+          let matched = leaf.text.includes(v.needle);
+          if (!matched && unwrapped !== null && (v.form === 'base64' || v.form === 'hex')) {
+            matched = unwrapped.includes(v.needle);
+          }
+          if (!matched) continue;
           const key = `${token.id}\u0000${leaf.path}`;
           const prev = best.get(key);
           if (prev === undefined || formRank[v.form] > formRank[prev.form]) best.set(key, v);

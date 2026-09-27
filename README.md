@@ -161,7 +161,8 @@ mode it proceeds after the event.
 Known limits: the value must appear whole in a single argument (a value split
 across several arguments is not detected), matching is case-sensitive, other
 encodings (gzip, rot13, custom) are not checked, and only `tools/call`
-arguments are scanned.
+arguments are scanned. Line-wrapped base64 (the `base64` CLI's 76-column and
+`openssl`'s 64-column output) is matched after removing whitespace.
 
 ### Remote injection classifier
 
