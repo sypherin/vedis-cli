@@ -67,6 +67,16 @@ function defaultConfig(): VedisConfig {
     mode: 'warn',
     storePath: process.env.VEDIS_PIN_STORE || resolve(homedir(), '.vedis', 'pins'),
   },
+  // The remote classifier is off unless configured: a deployment with no classifier
+  // service must behave exactly as before it existed.
+  classifier: {
+    enabled: false,
+    timeoutMs: 2000,
+    threshold: 0.5,
+    failMode: 'open',
+    scanArguments: true,
+    scanResponses: false,
+  },
   };
 }
 

@@ -17,6 +17,7 @@ import { RateLimiter } from '../middleware/rate-limiter.js';
 import { BrainClient } from '../middleware/brain.js';
 import { PinStore, serverKeyFor } from '../middleware/pinning.js';
 import { CanaryGuard } from '../middleware/canary.js';
+import { ClassifierGuard } from '../middleware/classifier.js';
 import { Forwarder } from './forwarder.js';
 import { buildCallEvent, type EventSeed } from './ingest-record.js';
 import { getDashboardHTML } from '../dashboard.js';
@@ -63,6 +64,7 @@ export class SSEServer {
   private brain: BrainClient;
   private pins: PinStore | null;
   private canaries: CanaryGuard;
+  private classifier: ClassifierGuard;
   private forwarder: Forwarder | null;
   private config: VedisConfig;
   private sessions = new Map<string, Session>();
@@ -86,6 +88,7 @@ export class SSEServer {
           config.pinning?.mode === 'block' ? 'block' : 'warn',
         );
     this.canaries = new CanaryGuard(config.canaries);
+    this.classifier = new ClassifierGuard(config.classifier);
 
     // Telemetry only. Absent endpoint => null, and the proxy behaves exactly as before.
     const ingest = config.ingest;
@@ -537,6 +540,42 @@ export class SSEServer {
           }
         }
 
+        // 0c. Remote injection classifier (§F3). A hit is handled exactly like a
+        // scanner hit; an unreachable classifier follows failMode and is always audited.
+        if (this.classifier.active && this.classifier.scanArguments) {
+          const cls = await this.classifier.scan(JSON.stringify(params?.arguments ?? {}), 'request');
+          if (cls.verdict.outcome === 'hit') {
+            console.error(chalk.red(`[vedis] Classifier: ${cls.reason}`));
+            this.trackAudit(ClassifierGuard.hitEntry(cls.verdict, toolName, req.method));
+            const score = cls.verdict.score ?? 0;
+            this.emitCall(session, {
+              tool: toolName ?? '',
+              args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
+              verdict: 'deny',
+              reason: cls.reason,
+              policyHits: ['classifier'],
+              injectionScore: score,
+              injectionTier: this.tierForScore(score),
+              latencyMs: Date.now() - startTime,
+            });
+            this.sendSSEError(session, req, -32006, `Vedis classifier: ${cls.reason}`);
+            this.endPost(res);
+            return;
+          }
+          if (cls.verdict.outcome === 'fail_open' || cls.verdict.outcome === 'fail_closed') {
+            this.trackAudit(ClassifierGuard.auditEntry(
+              cls.verdict, toolName, req.method,
+              this.config.classifier?.failMode === 'closed' ? 'closed' : 'open',
+            ));
+            if (cls.blocked) {
+              console.error(chalk.red(`[vedis] Classifier: ${cls.reason}`));
+              this.sendSSEError(session, req, -32006, `Vedis classifier: ${cls.reason}`);
+              this.endPost(res);
+              return;
+            }
+          }
+        }
+
         // 1. Policy check
         const policyResult = this.policy.check(toolName, params?.arguments);
         if (!policyResult.allowed) {
@@ -732,6 +771,8 @@ export class SSEServer {
             this.brain.isEnabled && (this.brain.mode !== 'flagged' || filtered.length > 0);
           let brainBlocked = false;
           let outputRedacted = false;
+          let classifierBlocked = false;
+          let classifierReason = '';
           if (checkResponse) {
             const verdict = await this.brain.analyze({
               direction: 'response',
@@ -753,12 +794,41 @@ export class SSEServer {
             }
           }
 
+          // §F3: same classifier on tool responses (tool output is the classic
+          // indirect-injection vector). Off unless scan_responses: true.
+          if (this.classifier.active && this.classifier.scanResponses) {
+            const responseText = responseTextOf(resp.result) ?? '';
+            if (responseText.length > 0) {
+              const cls = await this.classifier.scan(responseText, 'response');
+              if (cls.verdict.outcome === 'hit') {
+                console.error(chalk.red(`[vedis] Classifier blocked response: ${cls.reason}`));
+                this.trackAudit(ClassifierGuard.hitEntry(cls.verdict, pending.tool, pending.method));
+                delete (resp as { result?: unknown }).result;
+                resp.error = { code: -32006, message: `Vedis classifier: ${cls.reason}` };
+                classifierBlocked = true;
+                classifierReason = cls.reason;
+              } else if (cls.verdict.outcome === 'fail_open' || cls.verdict.outcome === 'fail_closed') {
+                this.trackAudit(ClassifierGuard.auditEntry(
+                  cls.verdict, pending.tool, pending.method,
+                  this.config.classifier?.failMode === 'closed' ? 'closed' : 'open',
+                ));
+                if (cls.blocked) {
+                  console.error(chalk.red(`[vedis] Classifier blocked response: ${cls.reason}`));
+                  delete (resp as { result?: unknown }).result;
+                  resp.error = { code: -32006, message: `Vedis classifier: ${cls.reason}` };
+                  classifierBlocked = true;
+                  classifierReason = cls.reason;
+                }
+              }
+            }
+          }
+
           this.trackAudit({
             timestamp: new Date().toISOString(),
             direction: 'response',
             method: pending.method,
             tool: pending.tool,
-            blocked: brainBlocked,
+            blocked: brainBlocked || classifierBlocked,
             threats: [],
             filtered,
             latencyMs: Date.now() - pending.startTime,
@@ -767,9 +837,9 @@ export class SSEServer {
           // One ingest record per tool call, carrying the final verdict + response digest.
           this.emitCall(session, {
             tool: pending.tool ?? 'unknown',
-            verdict: brainBlocked ? 'deny' : (seed?.verdict ?? 'allow'),
-            reason: brainBlocked ? 'brain blocked tool output' : (seed?.reason ?? ''),
-            policyHits: brainBlocked ? ['brain:response'] : (seed?.policyHits ?? null),
+            verdict: brainBlocked ? 'deny' : classifierBlocked ? 'deny' : (seed?.verdict ?? 'allow'),
+            reason: brainBlocked ? 'brain blocked tool output' : classifierBlocked ? classifierReason : (seed?.reason ?? ''),
+            policyHits: brainBlocked ? ['brain:response'] : classifierBlocked ? ['classifier:response'] : (seed?.policyHits ?? null),
             latencyMs: Date.now() - pending.startTime,
             redacted: filtered.length > 0 || outputRedacted || Boolean(seed?.redacted),
             responseText: responseTextOf(resp.result),

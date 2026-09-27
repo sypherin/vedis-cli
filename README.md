@@ -127,6 +127,29 @@ canary id, the encoding form and the argument path — never the canary value
 itself. In `block` mode the call is refused with a JSON-RPC error; in `warn`
 mode it proceeds after the event.
 
+### Remote injection classifier
+
+The local scanner is regex-based — blind to a paraphrased injection. Point Vedis
+at a small classifier service and it scores the text before the call goes
+through (and optionally the tool result coming back):
+
+```yaml
+classifier:
+  enabled: true
+  url: http://127.0.0.1:8123/classify   # your service; vedis runs nothing
+  threshold: 0.5
+  timeoutMs: 2000
+  failMode: open          # open = allow when the classifier is down; closed = refuse
+  scanArguments: true
+  scanResponses: false    # also scan tool output (indirect injection)
+```
+
+A score at or above `threshold` is handled exactly like a scanner hit: the call
+is refused with a JSON-RPC error and a `classifier_hit` audit event. A timeout,
+an unreachable service or a malformed answer follows `failMode` — and is audited
+either way (`classifier_timeout` / `classifier_error`), never silently. The wire
+contract and how to run a service behind it: [`docs/classifier.md`](docs/classifier.md).
+
 ## Use
 
 ```
