@@ -16,6 +16,7 @@ import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { BrainClient } from '../middleware/brain.js';
 import { PinStore, serverKeyFor } from '../middleware/pinning.js';
+import { CanaryGuard } from '../middleware/canary.js';
 import { Forwarder } from './forwarder.js';
 import { buildCallEvent, type EventSeed } from './ingest-record.js';
 import { getDashboardHTML } from '../dashboard.js';
@@ -61,6 +62,7 @@ export class SSEServer {
   private rateLimiter: RateLimiter;
   private brain: BrainClient;
   private pins: PinStore | null;
+  private canaries: CanaryGuard;
   private forwarder: Forwarder | null;
   private config: VedisConfig;
   private sessions = new Map<string, Session>();
@@ -83,6 +85,7 @@ export class SSEServer {
           serverKeyFor(config.upstream),
           config.pinning?.mode === 'block' ? 'block' : 'warn',
         );
+    this.canaries = new CanaryGuard(config.canaries);
 
     // Telemetry only. Absent endpoint => null, and the proxy behaves exactly as before.
     const ingest = config.ingest;
@@ -515,6 +518,23 @@ export class SSEServer {
           this.sendSSEError(session, req, -32004, `Vedis pinning: ${pinCheck.reason}`);
           this.endPost(res);
           return;
+        }
+
+        // 0b. Canary gate (§F2): a planted secret appearing in outgoing arguments
+        // means something is exfiltrating it.
+        if (!this.canaries.inactive) {
+          const canaryHits = this.canaries.scanArguments(params?.arguments);
+          if (canaryHits.length > 0) {
+            const check = this.canaries.evaluate(canaryHits);
+            const blocked = !check.allowed;
+            console.error(chalk.red(`[vedis] ${blocked ? 'BLOCKED' : 'WARNING'} by canary: ${toolName} — ${check.reason}`));
+            this.trackAudit(CanaryGuard.auditEntry(toolName, canaryHits, blocked, Date.now() - startTime));
+            if (blocked) {
+              this.sendSSEError(session, req, -32005, `Vedis canary: ${check.reason}`);
+              this.endPost(res);
+              return;
+            }
+          }
         }
 
         // 1. Policy check

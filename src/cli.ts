@@ -6,6 +6,7 @@ import { loadConfig } from './config.js';
 import { StdioProxy } from './proxy/stdio-proxy.js';
 import { Scanner } from './middleware/scanner.js';
 import { PinStore, serverKeyFor, type PinStoreFile } from './middleware/pinning.js';
+import { newCanary } from './middleware/canary.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -208,6 +209,26 @@ pins
     const { storeDir, serverKey } = pinContext(opts.config);
     if (PinStore.reset(storeDir, serverKey)) console.log(chalk.green(`Pin store reset (${storeDir}/${serverKey}.json).`));
     else console.error(chalk.red('Could not reset the pin store.'));
+  });
+
+const canary = program
+  .command('canary')
+  .description('Canary tokens — plant fake secrets, detect their exfiltration');
+
+canary
+  .command('new')
+  .description('Generate a random fake canary token and print the config snippet')
+  .option('--kind <kind>', 'Token format: aws | github | generic', 'generic')
+  .action((opts: { kind: string }) => {
+    const kind = opts.kind as 'aws' | 'github' | 'generic';
+    if (kind !== 'aws' && kind !== 'github' && kind !== 'generic') {
+      console.error(chalk.red(`Unknown --kind "${opts.kind}" (expected aws, github or generic).`));
+      process.exit(1);
+    }
+    const c = newCanary(kind);
+    console.log(chalk.bold('Canary token: ') + chalk.cyan(c.value));
+    console.log(chalk.dim('\nPlant this value where only an exfiltrator would read it (a credentials file, an env var, a DB row), then add to vedis.config.yaml:\n'));
+    console.log(c.snippet);
   });
 
 program

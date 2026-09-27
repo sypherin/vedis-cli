@@ -8,6 +8,7 @@ import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { BrainClient } from '../middleware/brain.js';
 import { PinStore, serverKeyFor } from '../middleware/pinning.js';
+import { CanaryGuard } from '../middleware/canary.js';
 import { Forwarder } from './forwarder.js';
 import chalk from 'chalk';
 import { randomUUID } from 'node:crypto';
@@ -35,6 +36,7 @@ export class StdioProxy {
   private rateLimiter: RateLimiter;
   private brain: BrainClient;
   private pins: PinStore | null;
+  private canaries: CanaryGuard;
   private forwarder: Forwarder | null;
   private readonly sessionId: string;
   private eventSeq = 0;
@@ -58,6 +60,7 @@ export class StdioProxy {
           serverKeyFor(config.upstream),
           config.pinning?.mode === 'block' ? 'block' : 'warn',
         );
+    this.canaries = new CanaryGuard(config.canaries);
     this.sessionId = `sess_${randomUUID()}`;
 
     // Telemetry only. Absent endpoint => null, and the proxy behaves exactly as before.
@@ -206,6 +209,22 @@ export class StdioProxy {
           });
           this.sendError(req, -32004, `Vedis pinning: ${pinCheck.reason}`);
           return;
+        }
+
+        // 0b. Canary gate (§F2): a planted secret appearing in outgoing arguments
+        // means something is exfiltrating it.
+        if (!this.canaries.inactive) {
+          const canaryHits = this.canaries.scanArguments(params?.arguments);
+          if (canaryHits.length > 0) {
+            const check = this.canaries.evaluate(canaryHits);
+            const blocked = !check.allowed;
+            console.error(chalk.red(`[vedis] ${blocked ? 'BLOCKED' : 'WARNING'} by canary: ${toolName} — ${check.reason}`));
+            this.audit.log(CanaryGuard.auditEntry(toolName, canaryHits, blocked, Date.now() - startTime));
+            if (blocked) {
+              this.sendError(req, -32005, `Vedis canary: ${check.reason}`);
+              return;
+            }
+          }
         }
 
         // 1. Policy check
