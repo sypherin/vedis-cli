@@ -1,4 +1,5 @@
 import { readFileSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import YAML from 'yaml';
 import type { VedisConfig } from './types.js';
@@ -59,6 +60,13 @@ function defaultConfig(): VedisConfig {
   rateLimit: {
     requestsPerMinute: 120,
   },
+  // Tool pinning is on by default but in 'warn' mode: drift is audited, nothing is
+  // hidden from the agent until the operator opts into 'block'.
+  pinning: {
+    enabled: true,
+    mode: 'warn',
+    storePath: process.env.VEDIS_PIN_STORE || resolve(homedir(), '.vedis', 'pins'),
+  },
   };
 }
 
@@ -76,6 +84,11 @@ const SNAKE_KEYS: Record<string, string> = {
   proxy_id: 'proxyId',
   client_version: 'clientVersion',
   api_key: 'apiKey',
+  store_path: 'storePath',
+  scan_arguments: 'scanArguments',
+  scan_responses: 'scanResponses',
+  fail_mode: 'failMode',
+  timeout_ms: 'timeoutMs',
 };
 
 function normalizeKeys(obj: unknown): any {
@@ -128,6 +141,9 @@ function mergeConfig(defaults: VedisConfig, overrides: Partial<VedisConfig>): Ve
     rateLimit: { ...defaults.rateLimit, ...overrides.rateLimit },
     brain: { ...defaults.brain, ...overrides.brain },
     server: overrides.server ?? defaults.server,
+    pinning: { ...defaults.pinning, ...overrides.pinning },
+    canaries: overrides.canaries ?? defaults.canaries,
+    classifier: { ...defaults.classifier, ...overrides.classifier },
   };
 
   // Validate
@@ -138,6 +154,18 @@ function mergeConfig(defaults: VedisConfig, overrides: Partial<VedisConfig>): Ve
   if (merged.scanner?.action && !['block', 'warn', 'log'].includes(merged.scanner.action)) {
     console.error(`[vedis] Warning: invalid scanner action "${merged.scanner.action}", using "block"`);
     merged.scanner.action = 'block';
+  }
+  if (merged.pinning?.mode && !['warn', 'block'].includes(merged.pinning.mode)) {
+    console.error(`[vedis] Warning: invalid pinning mode "${merged.pinning.mode}", using "warn"`);
+    merged.pinning.mode = 'warn';
+  }
+  if (merged.canaries?.action && !['block', 'warn'].includes(merged.canaries.action)) {
+    console.error(`[vedis] Warning: invalid canaries action "${merged.canaries.action}", using "block"`);
+    merged.canaries.action = 'block';
+  }
+  if (merged.classifier?.failMode && !['open', 'closed'].includes(merged.classifier.failMode)) {
+    console.error(`[vedis] Warning: invalid classifier failMode "${merged.classifier.failMode}", using "open"`);
+    merged.classifier.failMode = 'open';
   }
   if (merged.rateLimit?.requestsPerMinute !== undefined && merged.rateLimit.requestsPerMinute < 0) {
     console.error(`[vedis] Warning: invalid rate limit ${merged.rateLimit.requestsPerMinute}, using 120`);

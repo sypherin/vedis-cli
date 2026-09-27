@@ -15,6 +15,7 @@ import { OutputFilter } from '../middleware/filter.js';
 import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { BrainClient } from '../middleware/brain.js';
+import { PinStore, serverKeyFor } from '../middleware/pinning.js';
 import { Forwarder } from './forwarder.js';
 import { buildCallEvent, type EventSeed } from './ingest-record.js';
 import { getDashboardHTML } from '../dashboard.js';
@@ -59,6 +60,7 @@ export class SSEServer {
   private audit: AuditLogger;
   private rateLimiter: RateLimiter;
   private brain: BrainClient;
+  private pins: PinStore | null;
   private forwarder: Forwarder | null;
   private config: VedisConfig;
   private sessions = new Map<string, Session>();
@@ -74,6 +76,13 @@ export class SSEServer {
     this.audit = new AuditLogger(config.audit);
     this.rateLimiter = new RateLimiter(config.rateLimit);
     this.brain = new BrainClient(config.brain);
+    this.pins = config.pinning?.enabled === false
+      ? null
+      : new PinStore(
+          config.pinning?.storePath ?? '.vedis-pins',
+          serverKeyFor(config.upstream),
+          config.pinning?.mode === 'block' ? 'block' : 'warn',
+        );
 
     // Telemetry only. Absent endpoint => null, and the proxy behaves exactly as before.
     const ingest = config.ingest;
@@ -485,6 +494,29 @@ export class SSEServer {
           });
         }
 
+        // 0. Pin gate (§F1): in block mode, refuse calls to tools the pin store has
+        // never seen (server added one the operator has not approved).
+        if (this.pins) this.pins.reload();
+        const pinCheck = this.pins?.checkCall(toolName);
+        if (pinCheck && !pinCheck.allowed) {
+          console.error(chalk.red(`[vedis] BLOCKED by pinning: ${toolName} — ${pinCheck.reason}`));
+          this.trackAudit({
+            timestamp: new Date().toISOString(),
+            direction: 'request',
+            method: req.method,
+            tool: toolName,
+            blocked: true,
+            threats: [],
+            filtered: [],
+            latencyMs: Date.now() - startTime,
+            event: 'tool_not_pinned',
+            detail: pinCheck.reason,
+          });
+          this.sendSSEError(session, req, -32004, `Vedis pinning: ${pinCheck.reason}`);
+          this.endPost(res);
+          return;
+        }
+
         // 1. Policy check
         const policyResult = this.policy.check(toolName, params?.arguments);
         if (!policyResult.allowed) {
@@ -652,6 +684,17 @@ export class SSEServer {
       if (pending) {
         session.pendingRequests.delete(resp.id);
         if (resp.id !== undefined) session.pendingIngestSeed.delete(resp.id);
+
+        // §F1: tools/list responses are where tool-definition drift (rug pulls) shows up.
+        if (this.pins && pending.method === 'tools/list' && resp.result) {
+          const checked = this.pins.inspectToolList(resp.result, this.audit);
+          if (checked) {
+            for (const e of checked.events) {
+              console.error(chalk.yellow(`[vedis] pinning: ${e.event} ${e.tool} — ${e.detail}`));
+            }
+            resp.result = checked.result;
+          }
+        }
 
         if (pending.method === 'tools/call' && resp.result) {
           // 3. Fast local output filter (PII / secrets) — always inline.

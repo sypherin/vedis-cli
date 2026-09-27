@@ -5,6 +5,7 @@ import chalk from 'chalk';
 import { loadConfig } from './config.js';
 import { StdioProxy } from './proxy/stdio-proxy.js';
 import { Scanner } from './middleware/scanner.js';
+import { PinStore, serverKeyFor, type PinStoreFile } from './middleware/pinning.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -148,6 +149,65 @@ brain:
     const { writeFileSync } = await import('node:fs');
     writeFileSync(outPath, template);
     console.log(chalk.green(`Created ${outPath}`));
+  });
+
+const pins = program
+  .command('pins')
+  .description('Tool-definition pins — detect MCP tool "rug pull" drift (trust-on-first-use)');
+
+/** Resolve the pin-store dir + server key from the same config the proxy uses. */
+function pinContext(configPath?: string): { storeDir: string; serverKey: string } {
+  const config = loadConfig(configPath);
+  return {
+    storeDir: config.pinning?.storePath ?? '.vedis-pins',
+    serverKey: serverKeyFor(config.upstream),
+  };
+}
+
+pins
+  .command('list')
+  .description('Show pinned tool definitions for the configured upstream')
+  .option('-c, --config <path>', 'Config file path')
+  .action((opts: { config?: string }) => {
+    const { storeDir, serverKey } = pinContext(opts.config);
+    const store = PinStore.readStore(storeDir, serverKey) as PinStoreFile;
+    const names = Object.keys(store.tools);
+    if (names.length === 0) {
+      console.log(chalk.dim(`No pins yet (store: ${PinStore.storePathFor(storeDir, serverKey)}). Pins are written on the first tools/list.`));
+      return;
+    }
+    console.log(chalk.bold(`Pins for upstream ${serverKey} (${storeDir})`));
+    for (const name of names.sort()) {
+      const pin = store.tools[name];
+      const drifted = pin.approvedHash !== undefined && pin.approvedHash !== pin.hash;
+      console.log(`  ${pin.hash.slice(0, 12)}  ${name}${drifted ? chalk.yellow('  (drifted — pending approval)') : ''}`);
+    }
+  });
+
+pins
+  .command('approve [tool] [hash]')
+  .description('Approve a drifted/added tool (or --all) so block mode stops refusing it. Optional hash = the new definition hash from the audit event.')
+  .option('--all', 'Approve every pending tool')
+  .option('-c, --config <path>', 'Config file path')
+  .action((tool: string | undefined, hash: string | undefined, opts: { all?: boolean; config?: string }) => {
+    const { storeDir, serverKey } = pinContext(opts.config);
+    const target = opts.all || tool === undefined ? '*' : tool;
+    const done = PinStore.approve(storeDir, serverKey, target, hash);
+    if (done.length === 0) {
+      console.log(chalk.dim('Nothing to approve (no matching pin in the store).'));
+      return;
+    }
+    for (const name of done) console.log(chalk.green(`Approved ${name} — the proxy will pin the approved definition on its next check.`));
+  });
+
+pins
+  .command('reset')
+  .description('Drop all pins for the configured upstream (next tools/list re-pins via TOFU)')
+  .option('-c, --config <path>', 'Config file path')
+  .action((opts: { config?: string }) => {
+    const { storeDir, serverKey } = pinContext(opts.config);
+    if (PinStore.reset(storeDir, serverKey)) console.log(chalk.green(`Pin store reset (${storeDir}/${serverKey}.json).`));
+    else console.error(chalk.red('Could not reset the pin store.'));
   });
 
 program

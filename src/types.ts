@@ -108,6 +108,45 @@ export interface VedisConfig {
   /** Hybrid deployment: the Strix vedis-engine brain (deep LLM red-team). */
   brain?: import('./middleware/brain.js').BrainConfig;
   server?: ServerConfig;
+  /** Tool-definition pinning: rug-pull drift detection on tools/list (§F1). */
+  pinning?: PinningConfig;
+  /** Canary/honeytoken egress detection on tools/call arguments (§F2). */
+  canaries?: CanaryConfig;
+  /** Pluggable remote injection classifier (§F3). */
+  classifier?: ClassifierConfig;
+}
+
+export interface PinningConfig {
+  enabled?: boolean;
+  /** 'warn' records drift and passes tools through; 'block' hides added/changed tools
+   * from tools/list and refuses tools/call to them. */
+  mode?: 'warn' | 'block';
+  /** Directory for per-upstream pin store JSON files. Default ~/.vedis/pins/. */
+  storePath?: string;
+}
+
+export interface CanaryToken {
+  id: string;
+  value: string;
+}
+
+export interface CanaryConfig {
+  enabled?: boolean;
+  action?: 'block' | 'warn';
+  tokens?: CanaryToken[];
+}
+
+export interface ClassifierConfig {
+  enabled?: boolean;
+  /** Classifier service URL: POST {"text":"..."} -> {"score":0..1,"label"?:string} */
+  url?: string;
+  timeoutMs?: number;
+  /** Score at or above which the text is handled like a scanner hit. Default 0.5. */
+  threshold?: number;
+  /** What a timeout / network error / malformed response does. Default 'open' (pass). */
+  failMode?: 'open' | 'closed';
+  scanArguments?: boolean;
+  scanResponses?: boolean;
 }
 
 export interface UpstreamConfig {
@@ -213,6 +252,15 @@ export interface AuditEntry {
   threats: Threat[];
   filtered: string[];
   latencyMs: number;
+  /**
+   * Security event name for non-tool-call occurrences the audit stream must carry
+   * (pin_created, tool_added, tool_removed, tool_definition_changed, canary_tripped,
+   * classifier_error, classifier_timeout). Absent on ordinary request/response entries.
+   */
+  event?: string;
+  /** Human-readable detail for `event` entries (tool name, changed field, hashes...).
+   * Never contains canary values. */
+  detail?: string;
 }
 
 export interface PolicyDecision {

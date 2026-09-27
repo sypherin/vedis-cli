@@ -7,6 +7,7 @@ import { OutputFilter } from '../middleware/filter.js';
 import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { BrainClient } from '../middleware/brain.js';
+import { PinStore, serverKeyFor } from '../middleware/pinning.js';
 import { Forwarder } from './forwarder.js';
 import chalk from 'chalk';
 import { randomUUID } from 'node:crypto';
@@ -33,6 +34,7 @@ export class StdioProxy {
   private audit: AuditLogger;
   private rateLimiter: RateLimiter;
   private brain: BrainClient;
+  private pins: PinStore | null;
   private forwarder: Forwarder | null;
   private readonly sessionId: string;
   private eventSeq = 0;
@@ -49,6 +51,13 @@ export class StdioProxy {
     this.audit = new AuditLogger(config.audit);
     this.rateLimiter = new RateLimiter(config.rateLimit);
     this.brain = new BrainClient(config.brain);
+    this.pins = config.pinning?.enabled === false
+      ? null
+      : new PinStore(
+          config.pinning?.storePath ?? '.vedis-pins',
+          serverKeyFor(config.upstream),
+          config.pinning?.mode === 'block' ? 'block' : 'warn',
+        );
     this.sessionId = `sess_${randomUUID()}`;
 
     // Telemetry only. Absent endpoint => null, and the proxy behaves exactly as before.
@@ -175,6 +184,28 @@ export class StdioProxy {
             startTime,
             args: (params?.arguments ?? undefined) as Record<string, unknown> | undefined,
           });
+        }
+
+        // 0. Pin gate (§F1): in block mode, refuse calls to tools the pin store has
+        // never seen (server added one the operator has not approved).
+        if (this.pins) this.pins.reload();
+        const pinCheck = this.pins?.checkCall(toolName);
+        if (pinCheck && !pinCheck.allowed) {
+          console.error(chalk.red(`[vedis] BLOCKED by pinning: ${toolName} — ${pinCheck.reason}`));
+          this.audit.log({
+            timestamp: new Date().toISOString(),
+            direction: 'request',
+            method: req.method,
+            tool: toolName,
+            blocked: true,
+            threats: [],
+            filtered: [],
+            latencyMs: Date.now() - startTime,
+            event: 'tool_not_pinned',
+            detail: pinCheck.reason,
+          });
+          this.sendError(req, -32004, `Vedis pinning: ${pinCheck.reason}`);
+          return;
         }
 
         // 1. Policy check
@@ -333,6 +364,17 @@ export class StdioProxy {
       if (pending) {
         this.pendingRequests.delete(resp.id);
         if (resp.id !== undefined) this.pendingIngestSeed.delete(resp.id);
+
+        // §F1: tools/list responses are where tool-definition drift (rug pulls) shows up.
+        if (this.pins && pending.method === 'tools/list' && resp.result) {
+          const checked = this.pins.inspectToolList(resp.result, this.audit);
+          if (checked) {
+            for (const e of checked.events) {
+              console.error(chalk.yellow(`[vedis] pinning: ${e.event} ${e.tool} — ${e.detail}`));
+            }
+            resp.result = checked.result;
+          }
+        }
 
         // Tool results only — this is where untrusted EXTERNAL content arrives.
         if (pending.method === 'tools/call' && resp.result) {
