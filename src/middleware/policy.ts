@@ -4,6 +4,7 @@ export class PolicyEngine {
   private allowed: Set<string> | null;
   private denied: Set<string>;
   private constraints: Map<string, Record<string, unknown>[]>;
+  private failMode: 'open' | 'closed';
 
   constructor(config?: PolicyConfig) {
     const tools = config?.tools;
@@ -12,13 +13,39 @@ export class PolicyEngine {
     this.allowed = tools?.allowed ? new Set(tools.allowed) : null;
     this.denied = new Set(tools?.denied ?? []);
     this.constraints = new Map();
+    this.failMode = config?.failMode === 'closed' ? 'closed' : 'open';
 
     for (const c of tools?.constrained ?? []) {
       this.constraints.set(c.name, c.rules);
     }
   }
 
+  /**
+   * §7(b). A rule the engine cannot evaluate is a security decision that never happened, so it
+   * has to resolve to allow or deny deliberately instead of escaping as an exception — which is
+   * what it used to do, taking the tool call with it. Concrete throw sources: a malformed glob
+   * in a deny/allow pattern or `path_must_match` (SyntaxError from `new RegExp`), a circular
+   * `args` (`JSON.stringify` in `max_length`), a non-object `deny_values` (`Object.entries`).
+   *
+   * 'open' preserves the historical behaviour; 'closed' denies, for deny-by-default installs.
+   */
   check(toolName: string, args?: Record<string, unknown>): PolicyDecision {
+    try {
+      return this.evaluate(toolName, args);
+    } catch (e) {
+      const detail = String((e as Error)?.message ?? e);
+      if (this.failMode === 'closed') {
+        return {
+          allowed: false,
+          reason: `Policy engine could not evaluate "${toolName}" (${detail}); failing closed`,
+        };
+      }
+      console.error(`[vedis] policy: could not evaluate "${toolName}" (${detail}); failing open`);
+      return { allowed: true, reason: `Policy engine error, failing open: ${detail}` };
+    }
+  }
+
+  private evaluate(toolName: string, args?: Record<string, unknown>): PolicyDecision {
     // Deny list takes priority
     if (this.denied.has(toolName)) {
       return { allowed: false, reason: `Tool "${toolName}" is explicitly denied` };

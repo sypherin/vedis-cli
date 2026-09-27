@@ -10,6 +10,17 @@ function parsePolicyVersion(raw?: string): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/**
+ * §7(b): what the proxy does when the policy engine itself throws. Telemetry is exempt and
+ * always fails open (§7(a)), which is why this governs the policy engine only. Anything
+ * unrecognised falls back to 'open' — the behaviour that predates this option, and a typo in
+ * an env var must not silently turn a permissive deployment into a deny-by-default one.
+ */
+function parseFailMode(raw?: string): 'open' | 'closed' | undefined {
+  const v = raw?.trim().toLowerCase();
+  return v === 'closed' || v === 'open' ? v : undefined;
+}
+
 // A function, not a module-level const. DEFAULT_CONFIG reads process.env, and a const freezes
 // those values at import time, so `VEDIS_AGENT=x vedis proxy` only worked by luck of when the
 // module was first loaded, and a caller that set env after import got a stale shared object.
@@ -25,7 +36,7 @@ function defaultConfig(): VedisConfig {
     sensitivity: 'medium',
     action: 'block',
   },
-  policy: {},
+  policy: { failMode: parseFailMode(process.env.VEDIS_FAIL_MODE) ?? 'open' },
   filter: {
     enabled: true,
     pii: true,
@@ -108,7 +119,9 @@ function mergeConfig(defaults: VedisConfig, overrides: Partial<VedisConfig>): Ve
     agent: overrides.agent ?? defaults.agent,
     policyVersion: overrides.policyVersion ?? defaults.policyVersion,
     scanner: { ...defaults.scanner, ...overrides.scanner },
-    policy: overrides.policy ?? defaults.policy,
+    // `policy` was the one section replaced wholesale instead of merged, so a file that set
+    // only `policy.tools` wiped the env-derived failMode. Merge it like every other section.
+    policy: { ...defaults.policy, ...overrides.policy },
     filter: { ...defaults.filter, ...overrides.filter },
     audit: { ...defaults.audit, ...overrides.audit },
     ingest: { ...defaults.ingest, ...overrides.ingest },

@@ -134,6 +134,14 @@ export interface PolicyConfig {
     allowed?: string[];
     denied?: string[];
   };
+  /**
+   * What to do when the policy engine itself fails — a malformed rule, or an argument shape
+   * it cannot evaluate. 'open' lets the call through: the pre-existing behaviour, and the
+   * safe default for a layer that must not take the agent down. 'closed' denies it, which is
+   * what a deny-by-default deployment wants. Env `VEDIS_FAIL_MODE` is the fallback; the
+   * config file wins. Never applies to the telemetry forwarder (§7(a)).
+   */
+  failMode?: 'open' | 'closed';
 }
 
 export interface ToolConstraint {
