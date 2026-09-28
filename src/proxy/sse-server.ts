@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import chalk from 'chalk';
 
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8'));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 import { MessageParser, serializeMessage, isRequest, isResponse } from './message.js';
 import type { JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, VedisConfig, ToolCallParams, AuditEntry } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
@@ -22,6 +23,7 @@ import { Forwarder } from './forwarder.js';
 import { buildCallEvent, type EventSeed } from './ingest-record.js';
 import { getDashboardHTML } from '../dashboard.js';
 import { getLandingHTML } from '../landing.js';
+import { checkRequest, setCorsHeaders, isLoopbackHost, type GuardDeps } from '../middleware/http-guard.js';
 
 /** Text of an MCP tool result, for the response_digest / response_bytes columns. */
 function responseTextOf(result: unknown): string | null {
@@ -71,6 +73,21 @@ export class SSEServer {
   private recentLogs: AuditEntry[] = [];
   private statsCounter = { scanned: 0, blocked: 0 };
   private startTime = Date.now();
+  /** F5: bearer token in force (env VEDIS_SERVE_TOKEN wins over config.server.authToken). Never logged. */
+  private authToken?: string;
+  /** F5: --allow-insecure-remote; a non-local bind without a token warns instead of refusing. */
+  private allowInsecureRemote = false;
+  /** F5: set once listening; the guard deps are fixed for the server's lifetime. */
+  private guardDeps?: GuardDeps;
+  /** Every upstream child ever spawned, so shutdown can find strays a session map lost. */
+  private readonly upstreamChildren = new Set<ChildProcess>();
+  /** Graceful-shutdown pass; the signal handler is a no-op once it started. */
+  private shuttingDown = false;
+
+  /** F5: CLI sets this before start() when --allow-insecure-remote was passed. */
+  setAllowInsecureRemote(on: boolean): void {
+    this.allowInsecureRemote = on;
+  }
 
   constructor(config: VedisConfig) {
     this.config = config;
@@ -108,12 +125,59 @@ export class SSEServer {
 
   start(): void {
     const port = this.config.server?.port ?? parseInt(process.env['PORT'] ?? '8080', 10);
-    const host = this.config.server?.host ?? '0.0.0.0';
+    const host = this.config.server?.host ?? '127.0.0.1';
+
+    // F5: a security proxy on a foreign interface with no token is an open door.
+    // Refuse to start unless the operator says they know what they are doing.
+    const token = process.env['VEDIS_SERVE_TOKEN'] ?? this.config.server?.authToken ?? undefined;
+    if (process.env['VEDIS_SERVE_TOKEN'] === '' && this.config.server?.authToken) {
+      console.error('[vedis] Warning: VEDIS_SERVE_TOKEN is set but empty, ignoring server.authToken, auth is off');
+    }
+    this.authToken = token !== undefined && token !== '' ? token : undefined;
+    if (!isLoopbackHost(host) && this.authToken === undefined && !this.allowInsecureRemote) {
+      console.error(
+        `[vedis] Refusing to bind ${host}:${port} without an auth token — every route would be` +
+        ' open to anyone who can reach the port. Set VEDIS_SERVE_TOKEN (or server.authToken' +
+        ' in the config), or pass --allow-insecure-remote to start anyway' +
+        ' (or drop --host / server.host to keep the 127.0.0.1 default).',
+      );
+      this.audit.close();
+      process.exit(2);
+    }
+    if (!isLoopbackHost(host) && this.authToken === undefined) {
+      console.error(
+        chalk.yellow(`[vedis] WARNING: insecure — serving on ${host}:${port} with NO auth token.`),
+      );
+    }
+
+    this.guardDeps = {
+      port,
+      boundLocal: isLoopbackHost(host),
+      config: this.config.server,
+      token: this.authToken,
+      audit: (event, detail) => {
+        this.trackAudit({
+          timestamp: new Date().toISOString(),
+          direction: 'request',
+          method: event,
+          blocked: true,
+          threats: [],
+          filtered: [],
+          latencyMs: 0,
+          event,
+          detail,
+        });
+      },
+    };
 
     const server = createServer((req, res) => this.handleRequest(req, res));
 
-    // Graceful shutdown
+    // Graceful shutdown: close sessions, take every upstream child down (SIGTERM,
+    // escalating to SIGKILL), drain telemetry/audit, then exit only once no child
+    // can still be alive — otherwise the proxy exits and orphans them.
     const shutdown = () => {
+      if (this.shuttingDown) return;
+      this.shuttingDown = true;
       console.error(chalk.yellow('[vedis] Shutting down...'));
       for (const [id, session] of this.sessions) {
         session.upstream.close();
@@ -122,12 +186,25 @@ export class SSEServer {
       }
       // Bounded flush of telemetry + audit before exit; an unreachable cockpit must
       // never hold the server open (unspooled records survive in the spool either way).
-      void Promise.all([
+      const settled = Promise.all([
         this.forwarder?.close(2000) ?? Promise.resolve(),
         this.audit.drained(),
-      ]).catch(() => { /* fail open */ }).then(() => {
+      ]).catch(() => { /* fail open */ });
+      // Child teardown is bounded by its own grace period plus a SIGKILL margin, so
+      // it can never hold the exit longer than the telemetry/audit flush.
+      const childrenGone = Promise.race([
+        this.terminateAllUpstreams(),
+        sleep(4000),
+      ]).catch(() => { /* fail open */ });
+      void Promise.all([settled, sleep(1000), childrenGone]).then(async () => {
         this.audit.close();
+        // process.exit() truncates pending async writes to a piped stderr, so the
+        // SIGKILL-escalation line logged moments earlier can vanish before the
+        // parent reads it. Yield until stderr's write queue drains, then exit.
+        await new Promise<void>((r) => process.stderr.write('', () => r()));
         server.close(() => process.exit(0));
+        // server.close() waits for live keep-alive connections; nothing may block exit.
+        setTimeout(() => process.exit(0), 500).unref();
       });
       setTimeout(() => process.exit(1), 5000); // force exit after 5s
     };
@@ -141,10 +218,12 @@ export class SSEServer {
   }
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
-    // CORS
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    // F5: Origin / Host / bearer-token guards run before anything else. A request
+    // rejected there is answered and must not touch CORS headers or the routes below.
+    if (this.guardDeps && checkRequest(req, res, this.guardDeps)) return;
+
+    // CORS (echoes the exact allowed origin; never '*')
+    if (this.guardDeps) setCorsHeaders(req, res, this.guardDeps);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -303,6 +382,10 @@ export class SSEServer {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...env },
     });
+    // The test contract and the operator's ps output both need this pid.
+    console.error(`[vedis] spawned (pid ${child.pid})`);
+    this.upstreamChildren.add(child);
+    child.once('exit', () => this.upstreamChildren.delete(child));
 
     if (!child.stdin || !child.stdout) {
       child.kill();
@@ -326,9 +409,49 @@ export class SSEServer {
         child.stdin!.write(serializeMessage(msg));
       },
       close() {
-        child.kill();
+        // SIGTERM first; a child that ignores it gets SIGKILL after KILL_GRACE_MS.
+        // The 'exit' listener drops the child from upstreamChildren, so a child that
+        // is already gone costs nothing and the escalation timer cannot fire late.
+        SSEServer.terminateChild(child);
       },
     };
+  }
+
+  /** How long an upstream child gets to honour SIGTERM before it is SIGKILLed. */
+  private static readonly killGraceMs = 1500;
+
+  /** SIGTERM a child, escalating to SIGKILL if it ignores the grace period. */
+  private static terminateChild(child: ChildProcess): void {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill('SIGTERM');
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        console.error(`[vedis] upstream pid ${child.pid} ignored SIGTERM, escalating to SIGKILL`);
+        child.kill('SIGKILL');
+      }
+    }, SSEServer.killGraceMs);
+    timer.unref();
+  }
+
+  /**
+   * SIGTERM every upstream child, wait KILL_GRACE_MS, SIGKILL any survivor, and
+   * resolve once none of them can still be alive (so the caller can exit without
+   * orphaning anything). A child already gone is a no-op; a child mid-exit but not
+   * yet reaped resolves only after its 'exit' event, never early.
+   */
+  private async terminateAllUpstreams(): Promise<void> {
+    const children = [...this.upstreamChildren];
+    for (const child of children) SSEServer.terminateChild(child);
+    await Promise.all(children.map((child) => new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      const timer = setTimeout(() => {
+        if (child.exitCode !== null || child.signalCode !== null) return; // 'exit' resolves
+        console.error(`[vedis] upstream pid ${child.pid} survived the grace period, escalating to SIGKILL`);
+        child.kill('SIGKILL');
+      }, SSEServer.killGraceMs);
+      timer.unref();
+      child.once('exit', () => resolve());
+    })));
   }
 
   /**
@@ -387,6 +510,26 @@ export class SSEServer {
   private handleSSEConnect(_req: IncomingMessage, res: ServerResponse): void {
     const sessionId = randomUUID();
     const { command, url } = this.config.upstream;
+
+    // F5: session cap — reject BEFORE writing SSE headers or spawning an upstream, so an
+    // over-cap connect costs nothing.
+    const maxSessions = this.config.server?.maxSessions ?? 16;
+    if (this.sessions.size >= maxSessions) {
+      this.trackAudit({
+        timestamp: new Date().toISOString(),
+        direction: 'request',
+        method: 'session_limit',
+        blocked: true,
+        threats: [],
+        filtered: [],
+        latencyMs: 0,
+        event: 'session_limit',
+        detail: '/sse',
+      });
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Session limit reached' }));
+      return;
+    }
 
     if (!command && !url) {
       res.writeHead(500, { 'Content-Type': 'application/json' });

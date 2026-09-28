@@ -233,7 +233,28 @@ export interface RateLimitConfig {
 
 export interface ServerConfig {
   port?: number;
+  /** Bind address. Default '127.0.0.1' (F5): a security proxy must not appear on every
+   * interface unless the operator says so. */
   host?: string;
+  /** Bearer token required on every route except /health. Env VEDIS_SERVE_TOKEN wins.
+   * Never logged. */
+  authToken?: string;
+  /** Extra exact Origin values (scheme://host[:port]) allowed besides the server's own
+   * loopback origins. Exact string match, never a wildcard. */
+  allowedOrigins?: string[];
+  /** Extra Host-header names accepted besides 127.0.0.1 / localhost / [::1] (any port). */
+  allowedHosts?: string[];
+  /** Max concurrent SSE sessions. Default 16; beyond it GET /sse is 503 and no upstream
+   * is spawned. */
+  maxSessions?: number;
+  /** Wall-clock limit for one /mcp request round-trip (F6). Default 60000; beyond it the
+   * client gets JSON-RPC error -32007 and the pending entry is dropped. */
+  requestTimeoutMs?: number;
+  /** Upstream protocol dialect for the shared /mcp upstream (F6). 'legacy' (default): vedis
+   * performs the MCP handshake once per spawn and answers server/discover from the cached
+   * result. 'modern': the client's own initialize runs against the upstream and
+   * server/discover is forwarded live. */
+  upstreamProtocol?: 'legacy' | 'modern';
 }
 
 // Middleware types

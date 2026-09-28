@@ -187,6 +187,49 @@ an unreachable service or a malformed answer follows `failMode` — and is audit
 either way (`classifier_timeout` / `classifier_error`), never silently. The wire
 contract and how to run a service behind it: [`docs/classifier.md`](docs/classifier.md).
 
+### Security defaults (`vedis serve`) — **Breaking**
+
+Since F5, `vedis serve` is safe to leave running on a shared machine without extra config:
+
+- **Binds `127.0.0.1` by default.** Previously it listened on all interfaces.
+  `--host <addr>` (or `server.host` in the config) overrides; precedence
+  `--host` > `server.host` > `127.0.0.1`.
+- **A non-local bind needs an auth token.** Binding a non-loopback address with no
+  token refuses to start (exit 2) — a security proxy with no auth on a foreign
+  interface is an open door. Set `VEDIS_SERVE_TOKEN` (or `server.authToken`), or
+  pass `--allow-insecure-remote` to start anyway with a loud warning.
+- **Bearer token.** With a token set, every route except `/health` requires
+  `Authorization: Bearer <token>`; anything else gets `401` +
+  `WWW-Authenticate: Bearer`. The token is compared on SHA-256 digests
+  (timing-safe) and never logged or echoed. The dashboard reads it from the URL
+  fragment (`http://127.0.0.1:<port>/#token=…`) and sends it as a header — never
+  in a query string.
+- **Origin allowlist.** A browser `Origin` must equal the proxy's own origin or a
+  `server.allowedOrigins` entry (exact match, never `*`); anything else — including
+  `null` — is `403`. Requests with no `Origin` header (native clients, curl) are
+  unaffected. CORS responses echo the exact allowed origin with `Vary: Origin`.
+- **Host allowlist (DNS rebinding).** When bound to loopback, a `Host` header whose
+  hostname is not `127.0.0.1` / `localhost` / `[::1]` (any port) is `403`.
+  Extra names: `server.allowedHosts`.
+- **Session cap.** At most `server.maxSessions` (default 16) concurrent SSE sessions;
+  beyond that `GET /sse` returns `503` and no upstream is spawned.
+
+Every rejection lands in the audit log as one event (`origin_rejected`,
+`host_rejected`, `auth_failed`) whose detail is the route only — never a header
+value or the token.
+
+```yaml
+server:
+  port: 8080
+  host: 127.0.0.1          # default; a non-loopback value needs an auth token
+  authToken: ""            # or env VEDIS_SERVE_TOKEN (env wins, even when empty)
+  allowedOrigins:          # exact browser origins, in addition to the own origin
+    - http://localhost:3000
+  allowedHosts:            # extra Host names (loopback binds only)
+    - vedis.test
+  maxSessions: 16
+```
+
 ## Use
 
 ```

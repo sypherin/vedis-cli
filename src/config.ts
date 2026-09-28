@@ -232,6 +232,38 @@ function mergeConfig(defaults: VedisConfig, overrides: Partial<VedisConfig>): Ve
     console.error(`[vedis] Warning: invalid rate limit ${merged.rateLimit.requestsPerMinute}, using 120`);
     merged.rateLimit.requestsPerMinute = 120;
   }
+  // Server numeric options (F5): a maxSessions that is not a positive integer would either
+  // reject every session (0, NaN) or never trip (a string), so validate it like the rest.
+  const srv = merged.server as unknown as Record<string, unknown> | undefined;
+  if (srv && srv['maxSessions'] !== undefined && srv['maxSessions'] !== null) {
+    const raw = srv['maxSessions'];
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    if ((typeof raw !== 'string' && typeof raw !== 'number') || !Number.isInteger(n) || n < 1) {
+      console.error(`[vedis] Warning: invalid server maxSessions ${JSON.stringify(raw)} (expected an integer >= 1), using 16`);
+      srv['maxSessions'] = 16;
+    } else {
+      srv['maxSessions'] = n;
+    }
+  }
+  // requestTimeoutMs (F6): a NaN would reach setTimeout and every /mcp request would either
+  // fire its timeout immediately or never, depending on coercion — both silent.
+  if (srv && srv['requestTimeoutMs'] !== undefined && srv['requestTimeoutMs'] !== null) {
+    const raw = srv['requestTimeoutMs'];
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    if ((typeof raw !== 'string' && typeof raw !== 'number') || !Number.isFinite(n) || n < 1) {
+      console.error(`[vedis] Warning: invalid server requestTimeoutMs ${JSON.stringify(raw)} (expected a number >= 1), using 60000`);
+      srv['requestTimeoutMs'] = 60000;
+    } else {
+      srv['requestTimeoutMs'] = n;
+    }
+  }
+  // upstreamProtocol (F6): anything but the two known dialects leaves the shared /mcp
+  // handshake undefined, so a typo warns and falls back to the default 'legacy'.
+  if (srv && srv['upstreamProtocol'] !== undefined && srv['upstreamProtocol'] !== null
+      && !['legacy', 'modern'].includes(String(srv['upstreamProtocol']))) {
+    console.error(`[vedis] Warning: invalid server upstreamProtocol ${JSON.stringify(srv['upstreamProtocol'])} (expected "legacy" or "modern"), using "legacy"`);
+    srv['upstreamProtocol'] = 'legacy';
+  }
 
   if (merged.ingest && !merged.ingest.enabled && process.env.VEDIS_INGEST_ENDPOINT) {
     // An explicit endpoint in the env means the operator wants ingest even if the file

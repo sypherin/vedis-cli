@@ -77,6 +77,8 @@ program
   .description('Start the MCP proxy as an HTTP/SSE server (for Cloud Run)')
   .option('-c, --config <path>', 'Config file path')
   .option('-p, --port <port>', 'Port to listen on', '8080')
+  .option('--host <host>', 'Bind address (default 127.0.0.1; a non-local bind needs an auth token)')
+  .option('--allow-insecure-remote', 'Allow a non-local bind without an auth token (not recommended)')
   .option('--upstream <command>', 'Upstream MCP server command')
   .action(async (opts) => {
     const config = loadConfig(opts.config);
@@ -86,10 +88,12 @@ program
       config.upstream = { command: parts[0], args: parts.slice(1) };
     }
 
-    config.server = { ...config.server, port: parseInt(opts.port, 10) };
+    // F5 precedence: --host flag > config server.host > '127.0.0.1' (the server default).
+    config.server = { ...config.server, port: parseInt(opts.port, 10), host: opts.host ?? config.server?.host };
 
     const { SSEServer } = await import('./proxy/sse-server.js');
     const server = new SSEServer(config);
+    if (opts.allowInsecureRemote) server.setAllowInsecureRemote(true);
     server.start();
   });
 

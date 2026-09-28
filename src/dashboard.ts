@@ -238,6 +238,19 @@ const EXAMPLES = [
 ];
 let exIdx = 0;
 
+// F5: when the proxy has an auth token, the dashboard gets it from the URL fragment
+// (#token=...), which the browser never sends to the server — unlike a query string.
+// The token is never written to the page, only attached as a Bearer header.
+const AUTH_TOKEN = (() => {
+  const m = /(?:^|&)token=([^&]*)/.exec(location.hash.slice(1));
+  return m ? decodeURIComponent(m[1]) : null;
+})();
+function authHeaders(extra) {
+  const h = extra || {};
+  if (AUTH_TOKEN) h['Authorization'] = 'Bearer ' + AUTH_TOKEN;
+  return h;
+}
+
 function loadExample() {
   document.getElementById('scanInput').value = EXAMPLES[exIdx % EXAMPLES.length];
   exIdx++;
@@ -250,7 +263,7 @@ async function runScan() {
   try {
     const res = await fetch('/api/scan', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ text }),
     });
     const data = await res.json();
@@ -298,7 +311,7 @@ function updateStats() {
 
 async function pollStats() {
   try {
-    const res = await fetch('/stats');
+    const res = await fetch('/stats', { headers: authHeaders() });
     const data = await res.json();
     stats.sessions = data.activeSessions;
     stats.uptime = data.uptime;
@@ -313,7 +326,7 @@ async function pollStats() {
 
 async function pollLogs() {
   try {
-    const res = await fetch('/api/logs?limit=20');
+    const res = await fetch('/api/logs?limit=20', { headers: authHeaders() });
     const logs = await res.json();
     if (!Array.isArray(logs) || logs.length === 0) return;
     document.getElementById('logCount').textContent = logs.length + ' entries';
@@ -339,7 +352,7 @@ document.getElementById('scanInput').addEventListener('keydown', (e) => {
 
 async function loadConfig() {
   try {
-    const res = await fetch('/api/config');
+    const res = await fetch('/api/config', { headers: authHeaders() });
     const cfg = await res.json();
     if (cfg.scanner !== undefined) {
       document.getElementById('cfgScanner').innerHTML = cfg.scanner ? '<span class="on">Enabled</span>' : '<span class="off">Disabled</span>';
