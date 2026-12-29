@@ -37,6 +37,7 @@ export interface BrainVerdict {
   reasoning: string;
   latencyMs?: number;
   model?: string;
+  unread_chars?: number; // a very long item: this many characters in the middle were not read
 }
 
 export interface BrainItem {
@@ -73,10 +74,11 @@ export class BrainClient {
    * or null on ANY failure (disabled, timeout, network, non-2xx, unparseable)
    * so the caller falls back to the local rules. Never throws.
    */
-  async analyze(item: BrainItem): Promise<BrainVerdict | null> {
+  async analyze(item: BrainItem, note: (why: string) => void = () => {}): Promise<BrainVerdict | null> {
     if (!this.enabled) return null;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.timeoutMs);
+    let reached = false;
     try {
       const res = await fetch(`${this.url}/analyze`, {
         method: 'POST',
@@ -84,19 +86,26 @@ export class BrainClient {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.token}`,
         },
-        body: JSON.stringify(item),
+        body: JSON.stringify({ ...item, payload: item.payload ?? null }), // the service refuses an item without one
         signal: ac.signal,
       });
-      if (!res.ok) return null; // 401 / 502 / etc → fall back to local rules
-      const v = (await res.json()) as BrainVerdict;
+      if (!res.ok) { // 401 / 502 / etc → fall back to local rules
+        note(`answered with error ${res.status}`);
+        return null;
+      }
+      const v = JSON.parse(await res.text().then((t) => (reached = true, t))) as BrainVerdict;
       if (v && (v.verdict === 'allow' || v.verdict === 'block' || v.verdict === 'redact')) {
         v.threats = v.threats ?? [];
         v.redactions = v.redactions ?? [];
+        if (v.verdict !== 'block' && v.unread_chars) note(`left ${v.unread_chars} characters unread`);
         return v;
       }
+      note('gave no readable verdict');
       return null;
-    } catch {
-      return null; // timeout / network error → fall back to local rules
+    } catch { // timeout / network error → fall back to local rules
+      note(ac.signal.aborted ? `gave no answer in ${this.timeoutMs} ms`
+        : reached ? 'gave no readable verdict' : 'could not be reached');
+      return null;
     } finally {
       clearTimeout(timer);
     }

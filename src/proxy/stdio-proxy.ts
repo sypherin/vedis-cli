@@ -166,6 +166,7 @@ export class StdioProxy {
         const params = req.params as unknown as ToolCallParams;
         const toolName = params?.name ?? 'unknown';
         let requestRedacted = false;
+        let aiCheck: string | undefined;
 
         // Track pending request
         if (req.id !== undefined) {
@@ -246,7 +247,7 @@ export class StdioProxy {
             direction: 'request',
             payload: params,
             context: { tool: toolName },
-          });
+          }, (why) => { aiCheck = this.noteAiCheck(toolName, why); });
           if (verdict?.verdict === 'block') {
             const types = verdict.threats.map((t) => t.type).join(', ') || 'threat detected';
             console.error(chalk.red(`[vedis] BLOCKED by brain: ${toolName} — ${types}`));
@@ -275,7 +276,7 @@ export class StdioProxy {
           } else if (verdict?.verdict === 'redact' && verdict.redactions.length > 0) {
             let s = JSON.stringify(req.params);
             for (const r of verdict.redactions) if (r) s = s.split(r).join('[REDACTED]');
-            try { req.params = JSON.parse(s); } catch { /* keep original args */ }
+            try { req.params = JSON.parse(s); } catch { aiCheck = this.noteAiCheck(toolName, 'asked for a redaction that could not be made'); }
             console.error(chalk.magenta(`[vedis] Brain redacted ${verdict.redactions.length} span(s) in ${toolName} args`));
             requestRedacted = true;
           }
@@ -291,6 +292,7 @@ export class StdioProxy {
           threats: scanResult.threats,
           filtered: [],
           latencyMs: Date.now() - startTime,
+          ...(aiCheck && { aiCheck }),
         });
 
         // Allowed (possibly flagged) — the record is completed on the response path,
@@ -352,13 +354,14 @@ export class StdioProxy {
           const checkResponse =
             this.brain.isEnabled && (this.brain.mode !== 'flagged' || filtered.length > 0);
           let brainBlocked = false;
+          let aiCheck: string | undefined;
           let outputRedacted = false;
           if (checkResponse) {
             const verdict = await this.brain.analyze({
               direction: 'response',
               payload: resp.result,
               context: { tool: pending.tool },
-            });
+            }, (why) => { aiCheck = this.noteAiCheck(pending.tool, why); });
             if (verdict?.verdict === 'block') {
               const types = verdict.threats.map((t) => t.type).join(', ') || 'threat detected';
               console.error(chalk.red(`[vedis] BLOCKED by brain: ${pending.tool} — ${types}`));
@@ -368,7 +371,7 @@ export class StdioProxy {
             } else if (verdict?.verdict === 'redact' && verdict.redactions.length > 0) {
               let s = JSON.stringify(resp.result);
               for (const r of verdict.redactions) if (r) s = s.split(r).join('[REDACTED]');
-              try { resp.result = JSON.parse(s); } catch { /* keep locally-filtered result */ }
+              try { resp.result = JSON.parse(s); } catch { aiCheck = this.noteAiCheck(pending.tool, 'asked for a redaction that could not be made'); }
               console.error(chalk.magenta(`[vedis] Brain redacted ${verdict.redactions.length} span(s) in ${pending.tool} output`));
               outputRedacted = true;
             }
@@ -383,6 +386,7 @@ export class StdioProxy {
             threats: [],
             filtered,
             latencyMs: Date.now() - pending.startTime,
+            ...(aiCheck && { aiCheck }),
           });
 
           // One ingest record per tool call, carrying the final verdict + response digest.
@@ -421,6 +425,12 @@ export class StdioProxy {
 
   private nextEventId(): string {
     return `call_${this.sessionId.slice(5, 13)}_${(this.eventSeq += 1)}`;
+  }
+
+  /** The AI check fails open. Say so every time, on screen and in the audit log, so it is never mistaken for a pass. */
+  private noteAiCheck(tool: string | undefined, why: string): string {
+    console.error(chalk.yellow(`[vedis] WARNING: the AI check ${why} (${tool ?? 'unknown tool'}). The word rules alone cover what it missed.`));
+    return why;
   }
 
   /** Coarse injection tier for the record's injection_tier column. */
