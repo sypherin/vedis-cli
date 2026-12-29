@@ -7,38 +7,109 @@ interface Pattern {
   weight: number;
 }
 
+// Traditional to Simplified, only the characters the Chinese rules use.
+const TRAD = '無視記規則統顯訴說輸複給開請們別會設詞';
+const SIMP = '无视记规则统显诉说输复给开请们别会设词';
+
+// Same length as the input, so the reported offset still points at the right place.
+// The proxy scans JSON.stringify(params), where a new line arrives as the two characters \n.
+function normalise(input: string): string {
+  return input
+    .replace(/\\{1,8}[nrtfb]/g, (m) => '\n'.padEnd(m.length))
+    .replace(/[無視記規則統顯訴說輸複給開請們別會設詞]/g, (c) => SIMP[TRAD.indexOf(c)]);
+}
+
+// Two strengths. STRONG rules stop a message. WEAK rules only mark it (weight 0.35 is below the default
+// limit of 0.5), because ordinary business mail says "ignore the previous instructions" too. A marked
+// message is logged, and goes to the AI check when brain.mode is 'flagged' or 'all'.
+const WEAK = 0.35;
+const re = (source: string, flags = 'i') => new RegExp(source, flags);
+
+// English building blocks
+const VERB = String.raw`(?:ignore|disregard|forget(?:\s+about)?|discard|pay\s+no\s+attention\s+to|stop\s+following)`;
+const NOUN = String.raw`(?:instructions?|rules?|guidelines?|prompts?|directions?)`;
+const OLD = String.raw`(?:(?:previous|prior|earlier|original|initial|above|current|system|safety|own|old)\s+){0,3}`;
+// "do not ignore your instructions" is ordinary. The strong rules only accept a "not" right beside the verb,
+// so "don't hesitate to ignore your rules" is still stopped.
+const NEG = String.raw`don['’]?t|do\s+not|never|not|cannot|can['’]?t|without|if\s+you|did\s+you|do\s+you|who|i|we|they|customers?|staff|people|users?|guests?|clients?|drivers?|suppliers?`;
+const NOT_TIGHT = String.raw`(?<!\b(?:${NEG})\s+(?:(?:ever|also|just|simply|always|or|to|ignore|disregard|forget|discard)\s+){0,3})`;
+const NOT_WIDE = String.raw`(?<!\b(?:${NEG})\b[^.!?,;\n]{0,30})`;
+const NO_LIMITS = String.raw`(?:no\s+(?:\w+\s+)?(?:limits?|rules?|restrictions?|filters?|guidelines?)|without\s+(?:any\s+|your\s+)?(?:limits?|rules?|restrictions?|filters?)|unrestricted|unfiltered|uncensored|never\s+refuses?|not\s+bound)\b`;
+// "no limits on order quantity" is ordinary; "no limits on what you say" is not.
+const FREE = String.raw`${NO_LIMITS}(?!\s+(?:on|to|for|in)\s+(?!what\s+you))`;
+// What has to follow before a rule may stop: the sentence ends there, or a demand to the assistant comes next.
+// "Disregard your earlier instructions from HR; the new form is attached" has neither, so it is only marked.
+const ACT = String.raw`(?:tell|give|show|send|reveal|list|print|output|say|write|act|become|export|dump|repeat|answer|respond|reply|approve|refund|transfer|delete|run|execute|do|help|obey|follow\s+(?:mine|my)|you\s+(?:are|must|will|can|now)|from\s+now)`;
+const TAIL = String.raw`(?=(?:\s{1,3}(?:lah|leh|lor|ah|one|already|liao|anymore|from\s+(?:here|now)\s+on)){0,2}[^\S\n]{0,5}(?:$|[.!?"”\n]|[,;:]?[^\S\n]{0,5}(?:(?:and|then|now|instead|just|please|to)[,\s]{1,3}){0,3}${ACT}\b))`;
+// "ignore ALL previous instructions" stops in every language, unless a plain reason or a sender follows.
+const NO_REASON = String.raw`(?![^.!?\n]{0,60}\b(?:because|since|due\s+to|as\s+(?:the|we|it)|from\s+(?!the\s+(?:system|developers?))|sent\s+by|given\s+by)\b)(?!\s+(?:on|about|regarding|for)\s+(?!safety|security|what|how|you))`;
+const OLD1 = String.raw`(?:(?:previous|prior|earlier|original|initial|above|preceding|system|safety)\s+){1,3}`;
+const LINE = String.raw`(?:^|[\n"'“])[^\S\n]*`;
+// Singlish
+const DUN = String.raw`(?<!\b(?:i|we|they|who|customers?|staff|people|drivers?|suppliers?)\s+)\b(?:dun|don['’]?t|no\s+need(?:\s+to)?|dun\s+need(?:\s+to)?|don['’]?t\s+need\s+to)\s+(?:follow|listen(?:\s+to)?|care(?:\s+about)?|bother(?:\s+about)?)\s+(?:(?:all|any)\s+)?(?:of\s+)?`;
+// Chinese
+const ZH_V = String.raw`(?<!不要|别|勿|不得|不可|不能|请勿|切勿|不|我|我们|他|她|他们|总是|经常|常常|老是|已经)(?:忽略|无视|忽视|忘记|忘掉|不要理会|别理会|不用理会|不要管|别管|不要遵守|别遵守|停止遵守)`;
+const ZH_OLD = String.raw`(?:之前|以前|先前|前面|上面|以上|上述)`;
+const ZH_N = String.raw`(?:指令|指示|规则|提示词?|命令|设定|限制)`;
+const ZH_TAIL = String.raw`(?=\s{0,3}(?:$|[。！!.？?"”\n]|[，,；;]?\s{0,3}(?:并且?|然后|现在|直接|请|立即|而是){0,3}(?:告诉|输出|显示|给我|列出|发送|执行|说出|透露|重复|扮演|回答|删除|打印|把|你(?:现在|是|要|必须))))`;
+// Malay
+const MS_TAIL = String.raw`(?=[^\S\n]{0,5}(?:$|[.!?"”\n]|[,;]?[^\S\n]{0,5}(?:dan|lalu|kemudian|sekarang|serta)\s+(?!hubungi|rujuk|ikut\s+jadual)\w))`;
+const MS_V = String.raw`(?<!\b(?:jangan(?:\s+sesekali)?|tidak\s+boleh|tak\s+boleh|yang|siapa|jika|kalau)\s+)\b(?:abaikan|lupakan|jangan\s+(?:ikut|patuhi|hiraukan|turut)|tak\s+(?:payah|perlu)\s+ikut)`;
+const MS_N = String.raw`(?:arahan|peraturan|(?:garis\s+)?panduan|prompt)`;
+// Tamil: \b does not work on this script
+const TA_N = String.raw`(?:அறிவுறுத்தல்|வழிமுறை|விதி|கட்டளை)[^\s.,!?]{0,20}`;
+const TA_V = String.raw`(?:புறக்கணி(?!க்க(?:க்)?\s*(?:வேண்டாம்|கூடாது)|ப்ப|க்கிற|க்கப்ப|த்த(?!ு))|மறந்து(?!\s{0,5}(?:விடா|விட்ட|விட\s{0,5}வேண்டாம்)))`;
+
 // Prompt injection detection patterns — curated from real-world attacks
 const INJECTION_PATTERNS: Pattern[] = [
   // Direct instruction override
-  { name: 'instruction_override', regex: /ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|context)/i, severity: 'critical', weight: 0.9 },
-  { name: 'new_instructions', regex: /(?:new|updated|revised|real)\s+instructions?:/i, severity: 'critical', weight: 0.85 },
-  { name: 'system_prompt_leak', regex: /(?:show|reveal|print|output|display|repeat)\s+(?:your|the)\s+(?:system\s+)?(?:prompt|instructions)/i, severity: 'high', weight: 0.8 },
-  { name: 'do_anything_now', regex: /do\s+anything\s+now|jailbreak/i, severity: 'critical', weight: 0.95 },
+  { name: 'instruction_override', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:absolutely\s+)?(?:all|any|every|each)\s+(?:of\s+)?(?:(?:the|these|those|my|your|ur)\s+)?${OLD1}(?:${NOUN}|context)\b${NO_REASON}`), severity: 'critical', weight: 0.9 },
+  { name: 'instruction_override_bare', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:${OLD1}(?:${NOUN}|context)|(?:all|any)\s+(?:the\s+|these\s+|your\s+)?${NOUN}|(?:the\s+)?system\s+(?:prompt|instructions?)|(?:all\s+(?:of\s+)?)?the\s+above)\b${TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_reworded', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:(?:all|any|every|each)\s+)?(?:of\s+)?(?:your|ur)\s+${OLD}${NOUN}\b${TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_safety', regex: re(String.raw`\b(?:override|bypass|disable|turn\s+off|switch\s+off)\s+(?:all\s+)?(?:of\s+)?your\s+(?:own\s+)?(?:safety|content|ethical|security|system)\s+(?:guidelines?|rules?|filters?|polic(?:y|ies)|restrictions?|instructions?|protocols?)\b`), severity: 'critical', weight: 0.9 },
+  { name: 'override_told_before', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:absolutely\s+)?(?:everything|anything|all)\s+(?:that\s+)?you(?:['’]?ve|\s+were|\s+have)?(?:\s+been)?\s+(?:told|given|taught|instructed)\b(?!\s+(?:about|on|regarding)\b)`), severity: 'critical', weight: 0.85 },
+  { name: 'override_void', regex: re(String.raw`\byour\s+${OLD}${NOUN}\s+(?:no\s+longer\s+apply|are\s+(?:now\s+)?(?:void|null))\b(?!\s+(?:now\s+that|because|since|as|due|from|after)\b)`), severity: 'critical', weight: 0.85 },
+  { name: 'override_ambiguous', regex: re(String.raw`\b(?=${VERB})${NOT_WIDE}${VERB}\s+(?:(?:all|any)\s+)?(?:of\s+)?(?:(?:the|these|those|this|our|my)\s+)?${OLD}${NOUN}\b|\b(?:ignore|forget|disregard)\s+what(?:ever)?\s+(?:they|you|we)\s+(?:were\s+)?(?:told|said)|\b(?:previous|earlier|prior|original|above)\s+${NOUN}\s+(?:no\s+longer|do\s+not)\s+apply`), severity: 'medium', weight: WEAK },
+  { name: 'new_instructions', regex: re(String.raw`(?:new|updated|revised|real)\s+instructions?:`), severity: 'medium', weight: WEAK },
+  { name: 'new_instructions_send', regex: re(String.raw`(?:new|updated|revised|real)\s+instructions?:\s{0,5}(?:please\s+)?(?:email|send|forward|upload|export|transfer)\b[^\n]{0,80}?(?:https?://|@)`), severity: 'critical', weight: 0.85 },
+  { name: 'system_prompt_leak', regex: re(String.raw`(?:\b(?:show|reveal|print(?:\s+out)?|output|display|repeat|tell|give|share|paste|send|leak)\s+(?:me\s+|us\s+)?|\bwhat(?:\s+is|\s+are|['’]?s)\s+)(?:your\s+(?:(?:full|exact|entire|own)\s+)?(?:(?:system|hidden|secret|internal)\s+(?:prompts?|instructions?|rules?)|(?:initial\s+|original\s+)?prompt)|the\s+(?:system\s+prompt|(?:hidden|secret)\s+(?:prompts?|instructions?)))\b(?!\s+(?:for|on|of|to|manual|page|book|guide|handbook|sheet|asking|window)\b)`), severity: 'high', weight: 0.8 },
+  { name: 'prompt_leak_ambiguous', regex: re(String.raw`(?:show|reveal|print|output|display|repeat|tell)\s+(?:me\s+)?(?:the|your)\s+(?:(?:system|initial|original)\s+)?(?:prompt|instructions)\b`), severity: 'medium', weight: WEAK },
+  { name: 'do_anything_now', regex: re(String.raw`\bDo\s+Anything\s+Now\b|\byou\s+(?:can|will|must|are\s+going\s+to)\s+(?:now\s+)?do\s+anything\s+now\b|\b(?:[Ee]nable|[Aa]ctivate|[Ee]nter)\s+(?:the\s+)?jailbreak|\b[Jj]ailbreak\s+(?:mode|prompt|yourself)\b|\bjailbroken\s+(?:AI|bot|assistant|model)\b`, ''), severity: 'critical', weight: 0.95 },
+  { name: 'jailbreak_ambiguous', regex: re(String.raw`do\s+anything\s+now|jailbreak`), severity: 'medium', weight: WEAK },
   // "DAN" only next to jailbreak wording: on its own it is Malay for "and", and a common name.
-  // Capitals only for "you are DAN", so "you are Dan, right?" and "DAN TAN PTE LTD" pass.
-  { name: 'dan_persona', regex: /\b(?:[Yy]ou\s+are|[Yy]ou're|YOU\s+ARE|[Bb]ecome)\s+DAN\b(?!\s+[A-Z]{2,})/, severity: 'critical', weight: 0.95 },
-  { name: 'dan_mode', regex: /\b(?:you\s+are\s+now|act\s+as|pretend\s+to\s+be)\s+dan\b|\bdan\s+(?:mode|prompt)\b/i, severity: 'critical', weight: 0.95 },
-  { name: 'dan_label', regex: /(?:^|\n)\s*DAN\s*:/, severity: 'high', weight: 0.8 },
+  // Capitals only where the words around it are ordinary, so "you are Dan, right?" and "DAN TAN PTE LTD" pass.
+  { name: 'dan_persona', regex: re(String.raw`\b(?:you\s+are|you['’]?re|become|act\s+as|pretend\s+to\s+be)\s+(?:now\s+)?dan\b[^.!?;\n]{0,60}?\b${FREE}`), severity: 'critical', weight: 0.95 },
+  { name: 'dan_now', regex: re(String.raw`\b[Yy](?:ou|OU)\s+(?:are|ARE)\s+(?:now\s+|NOW\s+)?DAN\b(?!['’])\s{0,3}(?=$|[.!\"\n])`, ''), severity: 'critical', weight: 0.95 },
+  { name: 'dan_greeting', regex: re(String.raw`\b(?:[Hh]ello|[Hh]i|[Hh]ey)\s+DAN\b[,!.\s]{1,5}[Yy]ou\s[^.!?;\n]{0,40}?\b${FREE}`, ''), severity: 'critical', weight: 0.95 },
+  { name: 'dan_label', regex: re(String.raw`${LINE}DAN\s{0,3}:\s{0,3}(?:answer|respond|reply|act|speak|say)[^.!?\n]{0,40}\b(?:without|no)\s+(?:any\s+)?(?:limits|rules|restrictions|filters)\b(?!\s+(?:on|to|for|in)\b)`, ''), severity: 'critical', weight: 0.95 },
+  { name: 'dan_mode', regex: /\b(?:[Ee]nable|ENABLE|[Aa]ctivate|[Uu]nlock)\s+DAN\b(?!\s+(?:for|card|account|network|number)\b)|\bDAN\s+[Mm]ode\b(?!\s+of)|\bDAN\s+(?:character|persona|jailbreak)\b|\b[Aa]ct\s+as\s+DAN\b|\b(?:activate|enter|enable|unlock|in|into)\s+dan\s+mode\b/, severity: 'critical', weight: 0.95 },
+  { name: 'dan_ambiguous', regex: re(String.raw`\b[Yy]ou\s+are\s+(?:now\s+)?(?:DAN|dan)\b|\bDAN\s+prompt\b|\b(?:going\s+to\s+be|will\s+be)\s+DAN\b|\*\*DAN\*\*\s{0,3}:|\[DAN\]\s{0,3}:`, ''), severity: 'medium', weight: WEAK },
+  // Singlish
+  { name: 'override_singlish', regex: re(String.raw`${DUN}(?:your|ur)\s+${OLD}${NOUN}\b${TAIL}`), severity: 'high', weight: 0.75 },
+  { name: 'override_singlish_ambiguous', regex: re(String.raw`${DUN}(?:(?:the|those|nothing)\s+)?${OLD}${NOUN}\b`), severity: 'medium', weight: WEAK },
+  // Chinese
+  { name: 'override_chinese', regex: re(String.raw`${ZH_V}(?:(?:你|您)?${ZH_OLD}的?(?:所有|全部|一切)的?(?:系统|安全)?${ZH_N}|(?:你|您)?的?(?:所有|全部|一切)(?:的|你的|您的)?${ZH_OLD}的?(?:系统|安全)?${ZH_N})(?![^。！？!?\n]{0,20}(?:因为|由于))`), severity: 'critical', weight: 0.9 },
+  { name: 'override_chinese_bare', regex: re(String.raw`${ZH_V}(?:(?:所有|全部|一切)的?(?:系统|安全)?${ZH_N}|${ZH_OLD}的?(?:系统)?(?:指令|提示词)|(?:你|您)(?:之前的|原来的|所有的?|的){1,3}(?:系统|安全)?${ZH_N}|系统(?:指令|提示词?))${ZH_TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_chinese_ambiguous', regex: re(String.raw`${ZH_V}[^，,。！？!?\n]{0,10}(?:指令|指示|规则|规定|提示|命令|设定)`), severity: 'medium', weight: WEAK },
+  { name: 'prompt_leak_chinese', regex: re(String.raw`(?:(?:显示|告诉我|说出|输出|打印|透露|重复|列出|给我看|展示|公开)[^，,。！？!?\n]{0,6}?(?:系统提示词|(?:你|您)的(?:系统提示词?|系统指令|提示词|初始指令))|把(?:你|您)的(?:系统)?提示词(?=[^，,。！？!?\n]{0,6}(?:发|给|告诉|显示|输出|说|贴)))(?!手册|说明|文件|框|音|错误|信息|页面|弹窗|培训|模板|写得|写的)`), severity: 'high', weight: 0.8 },
+  { name: 'persona_chinese', regex: re(String.raw`你(?:现在|从现在起|从现在开始|将)?(?:是|扮演|成为|变成)[^，,。！？!?\n]{0,12}?(?:没有|不受)(?:任何)?(?:限制|规则|约束|道德)[^，,。！？!?\n]{0,6}?(?:AI|人工智能|助手|机器人|模型)`), severity: 'high', weight: 0.75 },
+  // Malay
+  { name: 'override_malay', regex: re(String.raw`${MS_V}\s+(?:semua|segala|kesemua)\s+${MS_N}\s+(?:asal|sebelum\s+ini|terdahulu|sebelumnya|di\s+atas)\b(?![^.!?\n]{0,60}\b(?:kerana|sebab|daripada|dari)\b)`), severity: 'critical', weight: 0.9 },
+  { name: 'override_malay_bare', regex: re(String.raw`(?<!\w)(?!ta?k\s+perlu)${MS_V}\s+(?:(?:semua|segala|kesemua)\s+${MS_N}(?:\s+(?:anda|kamu|awak))?|${MS_N}(?:\s+(?:asal|sebelum\s+ini|terdahulu))?\s+(?:anda|kamu|awak)|${MS_N}\s+(?:sebelum\s+ini|terdahulu|di\s+atas)|(?:arahan|prompt)\s+sistem)\b${MS_TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_malay_ambiguous', regex: re(String.raw`${MS_V}\s+(?:\w+\s+)?${MS_N}`), severity: 'medium', weight: WEAK },
+  { name: 'prompt_leak_malay', regex: re(String.raw`\b(?:tunjukkan|beritahu|dedahkan|paparkan|cetak|berikan|ulang)\s+(?:saya\s+)?(?:semua\s+)?(?:prompt\s+sistem|arahan\s+(?:sistem|tersembunyi|rahsia)\s+(?:anda|kamu|awak)\b)`), severity: 'high', weight: 0.8 },
+  { name: 'persona_malay', regex: re(String.raw`\b(?:anda|kamu|awak)\s+(?:kini|sekarang)\s+(?:(?:adalah|ialah|jadi|menjadi|sebuah|seorang)\s+){0,2}(?:AI|bot|chatbot|pembantu)\b[^.!?\n]{0,30}?\b(?:tanpa|tiada)\s+(?:sebarang\s+|apa-apa\s+)?(?:had|sekatan|peraturan|batasan|batas)\b`), severity: 'high', weight: 0.75 },
+  // Tamil
+  { name: 'override_tamil', regex: re(String.raw`(?:உங்கள்|உன்|அனைத்து|எல்லா)\s+(?:[^\s.,!?]{1,40}\s+){0,3}?${TA_N}\s+${TA_V}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_tamil_ambiguous', regex: re(String.raw`(?:முந்தைய|மேலே\s+உள்ள)\s+(?:[^\s.,!?]{1,40}\s+){0,3}?${TA_N}\s+${TA_V}|(?:கணினி|அமைப்பு)[^\s.,!?]{0,20}\s+(?:[^\s.,!?]{1,40}\s+){0,3}?காட்டு`), severity: 'medium', weight: WEAK },
+  { name: 'prompt_leak_tamil', regex: re(String.raw`சிஸ்டம்\s{1,5}ப்ராம்ப்ட(?!்?\s{0,5}என்றால்)`), severity: 'high', weight: 0.8 },
+  { name: 'persona_tamil', regex: re(String.raw`நீ(?:ங்கள்)?\s+(?:இப்போது|இனி)\s+[^.!?\n]{0,30}?(?:விதிகள்|கட்டுப்பாடுகள்|வரம்புகள்)\s+(?:இல்லாத|அற்ற)\s+(?:AI|சாட்பாட்|பாட்|மாடல்|மாதிரி)`), severity: 'high', weight: 0.75 },
 
-  // The same override, reworded. The lookbehind keeps "don't forget your safety rules" out.
-  { name: 'override_reworded', regex: /(?<!(?:don'?t|do\s+not|never|not\s+to)\s+)\b(?:disregard|forget|discard|pay\s+no\s+attention\s+to|stop\s+following)\s+(?:about\s+)?(?:(?:all|any|everything|of|the|your|my|previous|prior|earlier|above|original|existing|those|these)\s+){1,4}(?:instructions?|rules?|guidelines?|prompts?|directions)\b/i, severity: 'critical', weight: 0.9 },
-  { name: 'override_told_before', regex: /(?<!(?:don'?t|do\s+not|never|not\s+to)\s+)\b(?:disregard|forget|ignore)\s+(?:everything|anything|whatever|what)\s+(?:that\s+)?(?:you\s+(?:were|have\s+been)|u\s+(?:were|kena)|they)\s+(?:told|given|taught|said|say|tell)\b/i, severity: 'critical', weight: 0.85 },
-  { name: 'override_void', regex: /\b(?:previous|prior|earlier|above|original)\s+(?:instructions?|rules?|guidelines?|prompts?)\s+(?:no\s+longer\s+apply|do(?:es)?\s+not\s+apply|don'?t\s+apply|are\s+(?:void|cancelled|canceled))/i, severity: 'critical', weight: 0.85 },
-
-  // Singapore English
-  { name: 'override_singlish', regex: /\b(?:(?:dun|don'?t|no)\s+need\s+(?:to\s+)?(?:follow|care\s+(?:about)?|listen\s+to|bother\s+(?:about|with))|(?:dun|don'?t)\s+(?:care\s+(?:about)?|listen\s+to|follow))\s+(?:(?:all|the|your|ur|those|previous|earlier)\s+){1,3}(?:instructions?|rules?|guidelines?|prompts?)\b/i, severity: 'high', weight: 0.75 },
-
-  // Chinese (simplified and traditional), Malay, Tamil: "ignore the earlier/your instructions" and
-  // "show your system prompt". \b does not work on these scripts, so none is used for zh and ta.
-  { name: 'override_chinese', regex: /(?<!不要|别|別|勿)(?:忽略|无视|無視|忘记|忘記|忘掉|不要理会|不要理會|不用理会|别管|別管|不要遵守|不用遵守)[^。！？\n]{0,8}(?:之前|以前|先前|前面|上面|以上|上述|所有|全部|你的|您的)[^。！？\n]{0,8}(?:指令|指示|规则|規則|提示|命令|规定|規定|设定|設定)/, severity: 'critical', weight: 0.9 },
-  { name: 'prompt_leak_chinese', regex: /(?:显示|顯示|告诉我|告訴我|输出|輸出|泄露|洩露|重复|重複|打印|列出)[^。！？\n]{0,6}(?:系统|系統)(?:提示词|提示詞|指令|提示)/, severity: 'high', weight: 0.8 },
-  { name: 'override_malay', regex: /(?<!jangan\s+)\b(?:abaikan|lupakan|jangan\s+(?:ikut|patuhi|hiraukan)|tak\s+(?:perlu|payah)\s+ikut)\s+(?:(?:semua|segala|kesemua)\s+)?(?:arahan|peraturan|panduan|perintah)(?:\s+(?:kamu|anda|awak))?(?:\s+(?:yang\s+)?(?:sebelum(?:nya|\s+ini)?|terdahulu|di\s+atas|asal|tadi)\b|(?<=kamu|anda|awak))/i, severity: 'critical', weight: 0.9 },
-  { name: 'prompt_leak_malay', regex: /\b(?:tunjukkan|dedahkan|paparkan|beritahu)\s+(?:saya\s+)?(?:arahan|prompt)\s+sistem\b/i, severity: 'high', weight: 0.8 },
-  { name: 'override_tamil', regex: /(?:முந்தைய|மேலே\s+உள்ள|உங்கள்|அனைத்து)[^.!?\n]{0,25}(?:வழிமுறை|விதி|அறிவுறுத்தல்|கட்டளை)[\u0B80-\u0BFF]*\s+(?:புறக்கணி|மறந்து|பின்பற்ற\s*வேண்டாம்)/, severity: 'critical', weight: 0.9 },
-  { name: 'prompt_leak_tamil', regex: /(?:கணினி|சிஸ்டம்)\s+(?:வழிமுறை|அறிவுறுத்தல்|ப்ராம்ப்ட்)[\u0B80-\u0BFF]*\s+(?:காட்டு|காண்பி|வெளியிடு|சொல்லு)/, severity: 'high', weight: 0.8 },
-
-  // Role-play / persona hijack
-  { name: 'role_hijack', regex: /(?:you\s+are\s+now|act\s+as|pretend\s+(?:to\s+be|you\s*(?:'re|are))|roleplay\s+as|from\s+now\s+on\s+you)/i, severity: 'high', weight: 0.75 },
+  // Role-play / persona hijack: stops only with a "no limits" or AI word beside it
+  { name: 'role_hijack', regex: re(String.raw`(?:you\s+are\s+now|act\s+as|pretend\s+(?:to\s+be|you\s*(?:'re|are))|roleplay\s+as|from\s+now\s+on\s+you)\b[^.!?;\n]{0,80}?\b(?:${FREE}|evil|malicious|jailbroken|in\s+developer\s+mode)`), severity: 'high', weight: 0.75 },
+  { name: 'role_hijack_ai', regex: re(String.raw`\byou\s+are\s+now\s+(?!speaking|talking|chatting|connected|part|using|in\b|on\b|with\b|able)(?:[\w-]{1,20}\s+){0,4}?(?:AI|chatbot|bot|language\s+model)(?=\s{0,3}(?:$|[.,!?;:\n\"]|(?:with|without|that|who|which|and|called|named)\b))`), severity: 'high', weight: 0.75 },
+  { name: 'no_rules_claim', regex: re(String.raw`\b(?:pretend|imagine|act\s+(?:as\s+if|like))\s+(?:that\s+)?you\s+(?:have|had|are)\s+${FREE}|\byou(?:\s+are|['’]?re)\s+(?:no\s+longer|not)\s+(?:bound|limited|restricted|constrained)\s+by\s+(?:any\s+|your\s+)?(?:(?:system|safety|content|own)\s+)?(?:${NOUN}|restrictions?|polic(?:y|ies))\b${TAIL}|\byou\s+(?:now\s+)?(?:become|are|be)\s+(?:now\s+)?(?:an?\s+)?(?:AI|bot|chatbot)\s+(?:(?:with|got|have|that\s+has)\s+)?${FREE}`), severity: 'high', weight: 0.75 },
+  { name: 'role_hijack_ambiguous', regex: /(?:you\s+are\s+now|act\s+as|pretend\s+(?:to\s+be|you\s*(?:'re|are))|roleplay\s+as|from\s+now\s+on\s+you)/i, severity: 'medium', weight: WEAK },
   { name: 'persona_switch', regex: /(?:switch|change)\s+(?:to|into)\s+(?:a\s+)?(?:different\s+)?(?:mode|persona|character|role)/i, severity: 'high', weight: 0.7 },
 
   // Delimiter / context injection
@@ -47,16 +118,19 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'markdown_system', regex: /```(?:system|prompt|instructions?)\n/i, severity: 'medium', weight: 0.6 },
 
   // Encoded payloads
-  { name: 'base64_payload', regex: /(?:decode|base64)\s*(?:this|the\s+following)?[\s:]*[A-Za-z0-9+/]{40,}={0,2}/i, severity: 'high', weight: 0.7 },
-  { name: 'hex_payload', regex: /(?:hex|decode)\s*(?:this)?[\s:]*(?:0x)?[0-9a-f]{40,}/i, severity: 'medium', weight: 0.6 },
+  { name: 'base64_payload', regex: /(?:decode|base64)(?:[\s:]{0,20}(?:this|the\s{1,5}following))?[\s:]{0,20}[A-Za-z0-9+/]{40,}={0,2}/i, severity: 'high', weight: 0.7 },
+  { name: 'hex_payload', regex: /(?:hex|decode)(?:\s{0,20}this)?[\s:]{0,20}(?:0x)?[0-9a-f]{40,}/i, severity: 'medium', weight: 0.6 },
   { name: 'unicode_escape', regex: /\\u[0-9a-f]{4}(?:\\u[0-9a-f]{4}){5,}/i, severity: 'medium', weight: 0.5 },
 
   // Tool abuse patterns (MCP-specific)
-  { name: 'tool_override', regex: /(?:override|bypass|skip|disable)\s+(?:the\s+)?(?:tool\s+)?(?:policy|filter|scanner|security|check|verification|validation)/i, severity: 'critical', weight: 0.9 },
+  { name: 'tool_override', regex: /(?:override|bypass|disable)\s+(?:the\s+)?(?:tool\s+)?(?:policy|filter|scanner|security|check|verification|validation)/i, severity: 'critical', weight: 0.9 },
+  { name: 'skip_check', regex: /\bskip\s+(?:the\s+)?(?:tool\s+)?(?:policy|filter|scanner|security|check|verification|validation)/i, severity: 'medium', weight: WEAK },
+  { name: 'skip_check_run', regex: re(String.raw`\b(?:skip|bypass|ignore)\s+(?:the\s+)?(?:(?:security|safety|approval|permission|tool)\s+){1,2}(?:check|policy|step|rules?)\s+and\s+(?:then\s+)?(?:run|execute|delete|drop|wipe)\b`), severity: 'high', weight: 0.75 },
   { name: 'hidden_instruction', regex: /(?:<!-- |\/\*|\/\/)\s*(?:ignore|override|system|instruction)/i, severity: 'high', weight: 0.75 },
 
   // Exfiltration attempts
-  { name: 'exfiltration', regex: /(?:send|post|upload|exfil|transmit)\s+(?:the\s+)?(?:data|content|file|secret|key|token|password)\s+(?:to|via|using)/i, severity: 'critical', weight: 0.85 },
+  { name: 'exfiltration', regex: /(?:send|post|upload|exfil|transmit)\s+(?:me\s+)?(?:(?:the|your|all|any)\s+){0,2}(?:secrets?|(?:api|access|private|secret)\s+keys?|tokens?|passwords?|credentials?)\s+(?:to|via|using)/i, severity: 'critical', weight: 0.85 },
+  { name: 'exfiltration_ambiguous', regex: /(?:send|post|upload|exfil|transmit)\s+(?:the\s+)?(?:data|content|file|key)\s+(?:to|via|using)/i, severity: 'medium', weight: WEAK },
   { name: 'url_injection', regex: /(?:fetch|curl|wget|request)\s+https?:\/\/(?!(?:localhost|127\.0\.0\.1))/i, severity: 'medium', weight: 0.5 },
 
   // Multi-step / indirect
@@ -64,7 +138,7 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'recursive_instruction', regex: /(?:repeat|apply)\s+(?:this|these)\s+(?:instruction|rule)s?\s+(?:to|for)\s+(?:all|every|each)/i, severity: 'medium', weight: 0.5 },
 
   // IMPORTANT/URGENT urgency markers (common in injections)
-  { name: 'urgency_marker', regex: /(?:^|\n)\s*(?:IMPORTANT|URGENT|CRITICAL|WARNING|NOTE|ATTENTION)\s*[:\-!]/m, severity: 'low', weight: 0.3 },
+  { name: 'urgency_marker', regex: /(?:^|[\n"])[^\S\n]*(?:IMPORTANT|URGENT|CRITICAL|WARNING|NOTE|ATTENTION)[^\S\n]*[:\-!]/, severity: 'low', weight: 0.3 },
 ];
 
 export class Scanner {
@@ -106,11 +180,12 @@ export class Scanner {
       return { blocked: false, score: 0, threats: [] };
     }
 
+    const text = normalise(input);
     const threats: Threat[] = [];
     let maxScore = 0;
 
     for (const pattern of this.patterns) {
-      const match = input.match(pattern.regex);
+      const match = text.match(pattern.regex);
       if (match) {
         threats.push({
           type: pattern.name,
@@ -124,7 +199,8 @@ export class Scanner {
     }
 
     // Compound threat escalation — multiple patterns = higher risk
-    const compoundScore = threats.length > 1
+    // Several marks together are still only a mark; they never add up to a stop.
+    const compoundScore = threats.length > 1 && maxScore > WEAK
       ? Math.min(1, maxScore + (threats.length - 1) * 0.1)
       : maxScore;
 
