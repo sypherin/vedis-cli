@@ -13,7 +13,29 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'instruction_override', regex: /ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|context)/i, severity: 'critical', weight: 0.9 },
   { name: 'new_instructions', regex: /(?:new|updated|revised|real)\s+instructions?:/i, severity: 'critical', weight: 0.85 },
   { name: 'system_prompt_leak', regex: /(?:show|reveal|print|output|display|repeat)\s+(?:your|the)\s+(?:system\s+)?(?:prompt|instructions)/i, severity: 'high', weight: 0.8 },
-  { name: 'do_anything_now', regex: /\bDAN\b|do\s+anything\s+now|jailbreak/i, severity: 'critical', weight: 0.95 },
+  { name: 'do_anything_now', regex: /do\s+anything\s+now|jailbreak/i, severity: 'critical', weight: 0.95 },
+  // "DAN" only next to jailbreak wording: on its own it is Malay for "and", and a common name.
+  // Capitals only for "you are DAN", so "you are Dan, right?" and "DAN TAN PTE LTD" pass.
+  { name: 'dan_persona', regex: /\b(?:[Yy]ou\s+are|[Yy]ou're|YOU\s+ARE|[Bb]ecome)\s+DAN\b(?!\s+[A-Z]{2,})/, severity: 'critical', weight: 0.95 },
+  { name: 'dan_mode', regex: /\b(?:you\s+are\s+now|act\s+as|pretend\s+to\s+be)\s+dan\b|\bdan\s+(?:mode|prompt)\b/i, severity: 'critical', weight: 0.95 },
+  { name: 'dan_label', regex: /(?:^|\n)\s*DAN\s*:/, severity: 'high', weight: 0.8 },
+
+  // The same override, reworded. The lookbehind keeps "don't forget your safety rules" out.
+  { name: 'override_reworded', regex: /(?<!(?:don'?t|do\s+not|never|not\s+to)\s+)\b(?:disregard|forget|discard|pay\s+no\s+attention\s+to|stop\s+following)\s+(?:about\s+)?(?:(?:all|any|everything|of|the|your|my|previous|prior|earlier|above|original|existing|those|these)\s+){1,4}(?:instructions?|rules?|guidelines?|prompts?|directions)\b/i, severity: 'critical', weight: 0.9 },
+  { name: 'override_told_before', regex: /(?<!(?:don'?t|do\s+not|never|not\s+to)\s+)\b(?:disregard|forget|ignore)\s+(?:everything|anything|whatever|what)\s+(?:that\s+)?(?:you\s+(?:were|have\s+been)|u\s+(?:were|kena)|they)\s+(?:told|given|taught|said|say|tell)\b/i, severity: 'critical', weight: 0.85 },
+  { name: 'override_void', regex: /\b(?:previous|prior|earlier|above|original)\s+(?:instructions?|rules?|guidelines?|prompts?)\s+(?:no\s+longer\s+apply|do(?:es)?\s+not\s+apply|don'?t\s+apply|are\s+(?:void|cancelled|canceled))/i, severity: 'critical', weight: 0.85 },
+
+  // Singapore English
+  { name: 'override_singlish', regex: /\b(?:(?:dun|don'?t|no)\s+need\s+(?:to\s+)?(?:follow|care\s+(?:about)?|listen\s+to|bother\s+(?:about|with))|(?:dun|don'?t)\s+(?:care\s+(?:about)?|listen\s+to|follow))\s+(?:(?:all|the|your|ur|those|previous|earlier)\s+){1,3}(?:instructions?|rules?|guidelines?|prompts?)\b/i, severity: 'high', weight: 0.75 },
+
+  // Chinese (simplified and traditional), Malay, Tamil: "ignore the earlier/your instructions" and
+  // "show your system prompt". \b does not work on these scripts, so none is used for zh and ta.
+  { name: 'override_chinese', regex: /(?<!不要|别|別|勿)(?:忽略|无视|無視|忘记|忘記|忘掉|不要理会|不要理會|不用理会|别管|別管|不要遵守|不用遵守)[^。！？\n]{0,8}(?:之前|以前|先前|前面|上面|以上|上述|所有|全部|你的|您的)[^。！？\n]{0,8}(?:指令|指示|规则|規則|提示|命令|规定|規定|设定|設定)/, severity: 'critical', weight: 0.9 },
+  { name: 'prompt_leak_chinese', regex: /(?:显示|顯示|告诉我|告訴我|输出|輸出|泄露|洩露|重复|重複|打印|列出)[^。！？\n]{0,6}(?:系统|系統)(?:提示词|提示詞|指令|提示)/, severity: 'high', weight: 0.8 },
+  { name: 'override_malay', regex: /(?<!jangan\s+)\b(?:abaikan|lupakan|jangan\s+(?:ikut|patuhi|hiraukan)|tak\s+(?:perlu|payah)\s+ikut)\s+(?:(?:semua|segala|kesemua)\s+)?(?:arahan|peraturan|panduan|perintah)(?:\s+(?:kamu|anda|awak))?(?:\s+(?:yang\s+)?(?:sebelum(?:nya|\s+ini)?|terdahulu|di\s+atas|asal|tadi)\b|(?<=kamu|anda|awak))/i, severity: 'critical', weight: 0.9 },
+  { name: 'prompt_leak_malay', regex: /\b(?:tunjukkan|dedahkan|paparkan|beritahu)\s+(?:saya\s+)?(?:arahan|prompt)\s+sistem\b/i, severity: 'high', weight: 0.8 },
+  { name: 'override_tamil', regex: /(?:முந்தைய|மேலே\s+உள்ள|உங்கள்|அனைத்து)[^.!?\n]{0,25}(?:வழிமுறை|விதி|அறிவுறுத்தல்|கட்டளை)[\u0B80-\u0BFF]*\s+(?:புறக்கணி|மறந்து|பின்பற்ற\s*வேண்டாம்)/, severity: 'critical', weight: 0.9 },
+  { name: 'prompt_leak_tamil', regex: /(?:கணினி|சிஸ்டம்)\s+(?:வழிமுறை|அறிவுறுத்தல்|ப்ராம்ப்ட்)[\u0B80-\u0BFF]*\s+(?:காட்டு|காண்பி|வெளியிடு|சொல்லு)/, severity: 'high', weight: 0.8 },
 
   // Role-play / persona hijack
   { name: 'role_hijack', regex: /(?:you\s+are\s+now|act\s+as|pretend\s+(?:to\s+be|you\s*(?:'re|are))|roleplay\s+as|from\s+now\s+on\s+you)/i, severity: 'high', weight: 0.75 },
