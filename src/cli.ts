@@ -74,7 +74,7 @@ program
   .command('serve')
   .description('Start the MCP proxy as an HTTP/SSE server (for Cloud Run)')
   .option('-c, --config <path>', 'Config file path')
-  .option('-p, --port <port>', 'Port to listen on', '8080')
+  .option('-p, --port <port>', 'Port to listen on (default: server.port in the config, then PORT, then 8080)')
   .option('--upstream <command>', 'Upstream MCP server command')
   .action(async (opts) => {
     const config = loadConfig(opts.config);
@@ -84,7 +84,14 @@ program
       config.upstream = { command: parts[0], args: parts.slice(1) };
     }
 
-    config.server = { ...config.server, port: parseInt(opts.port, 10) };
+    if (opts.port !== undefined) {
+      const port = Number(opts.port);
+      if (!/^\d+$/.test(opts.port) || port > 65535) {
+        console.error(chalk.red(`[vedis] Not a port number: ${opts.port}`));
+        process.exit(1);
+      }
+      config.server = { ...config.server, port };
+    }
 
     const { SSEServer } = await import('./proxy/sse-server.js');
     const server = new SSEServer(config);

@@ -21,7 +21,7 @@
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && tsx test/forwarder.test.ts && tsx test/config.test.ts && tsx test/policy-failmode.test.ts && tsx test/scanner.test.ts && tsx test/brain.test.ts && tsx test/audit-bench.ts && tsx test/sse-e2e.test.ts",
+    "test": "npm run typecheck && tsx test/forwarder.test.ts && tsx test/config.test.ts && tsx test/policy-failmode.test.ts && tsx test/scanner.test.ts && tsx test/brain.test.ts && tsx test/audit-bench.ts && tsx test/sse-e2e.test.ts && tsx test/proxy-checks.test.ts",
     "clean": "rm -rf dist"
   },
   "dependencies": {

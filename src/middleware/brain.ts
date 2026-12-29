@@ -47,6 +47,7 @@ export interface BrainItem {
 }
 
 export class BrainClient {
+  private wanted: boolean;
   private enabled: boolean;
   private url: string;
   private token: string;
@@ -54,11 +55,17 @@ export class BrainClient {
   private _mode: 'all' | 'flagged' | 'external';
 
   constructor(config: BrainConfig = {}) {
+    this.wanted = Boolean(config.enabled);
     this.enabled = Boolean(config.enabled && config.url && config.token);
     this.url = (config.url ?? '').replace(/\/$/, '');
     this.token = config.token ?? '';
     this.timeoutMs = config.timeoutMs ?? 6000;
     this._mode = config.mode ?? 'external';
+  }
+
+  /** Switched on in the config, even if it cannot work for lack of an address or token. */
+  get isWanted(): boolean {
+    return this.wanted;
   }
 
   get isEnabled(): boolean {
@@ -75,7 +82,10 @@ export class BrainClient {
    * so the caller falls back to the local rules. Never throws.
    */
   async analyze(item: BrainItem, note: (why: string) => void = () => {}): Promise<BrainVerdict | null> {
-    if (!this.enabled) return null;
+    if (!this.enabled) {
+      if (this.wanted) note('is on but has no address or token');
+      return null;
+    }
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.timeoutMs);
     let reached = false;

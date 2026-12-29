@@ -49,9 +49,14 @@ export class AuditLogger {
           blocked INTEGER NOT NULL DEFAULT 0,
           threats TEXT,
           filtered TEXT,
-          latency_ms INTEGER
+          latency_ms INTEGER,
+          ai_check TEXT,
+          reason TEXT
         )
       `);
+      for (const column of ['ai_check', 'reason']) { // a file from before these columns
+        try { db.exec(`ALTER TABLE audit ADD COLUMN ${column} TEXT`); } catch { /* already there */ }
+      }
       db.exec(`
         CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit(timestamp);
         CREATE INDEX IF NOT EXISTS idx_audit_tool ON audit(tool);
@@ -59,8 +64,8 @@ export class AuditLogger {
       `);
       this.db = db;
       this.insertStmt = db.prepare(`
-        INSERT INTO audit (timestamp, direction, method, tool, blocked, threats, filtered, latency_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO audit (timestamp, direction, method, tool, blocked, threats, filtered, latency_ms, ai_check, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
     } catch {
       // SQLite optional — if better-sqlite3 not available, skip
@@ -91,6 +96,8 @@ export class AuditLogger {
           JSON.stringify(entry.threats),
           JSON.stringify(entry.filtered),
           entry.latencyMs,
+          entry.aiCheck ?? null,
+          entry.reason ?? null,
         );
       } catch { /* best effort */ }
     }

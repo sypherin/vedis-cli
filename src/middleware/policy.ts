@@ -1,3 +1,4 @@
+import { oneLine } from '../proxy/message.js';
 import type { PolicyConfig, PolicyDecision } from '../types.js';
 
 export class PolicyEngine {
@@ -40,7 +41,7 @@ export class PolicyEngine {
           reason: `Policy engine could not evaluate "${toolName}" (${detail}); failing closed`,
         };
       }
-      console.error(`[vedis] policy: could not evaluate "${toolName}" (${detail}); failing open`);
+      console.error(`[vedis] policy: could not evaluate "${oneLine(toolName)}" (${oneLine(detail, 300)}); failing open`);
       return { allowed: true, reason: `Policy engine error, failing open: ${detail}` };
     }
   }

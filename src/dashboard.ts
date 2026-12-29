@@ -324,7 +324,7 @@ async function pollLogs() {
         : l.filtered?.length ? '<span class="badge-filtered">Filtered</span>'
         : '<span class="badge-passed">Passed</span>';
       const threats = l.threats?.length ? l.threats.map(t => t.type).join(', ') : '—';
-      return '<tr><td>' + time + '</td><td>' + l.direction + '</td><td>' + (l.tool || l.method) + '</td><td>' + status + '</td><td>' + threats + '</td><td>' + (l.latencyMs || 0) + 'ms</td></tr>';
+      return '<tr><td>' + time + '</td><td>' + l.direction + '</td><td>' + esc(l.tool || l.method) + '</td><td>' + status + '</td><td>' + threats + '</td><td>' + (l.latencyMs || 0) + 'ms</td></tr>';
     }).join('');
   } catch {}
 }

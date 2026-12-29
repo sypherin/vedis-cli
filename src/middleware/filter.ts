@@ -1,3 +1,4 @@
+import { isObject, mapText } from '../proxy/message.js';
 import type { FilterConfig } from '../types.js';
 
 interface FilterPattern {
@@ -29,6 +30,9 @@ const SECRET_PATTERNS: FilterPattern[] = [
   { name: 'generic_secret', regex: /(?:password|passwd|secret|token|api_?key|apikey|auth)\s*[=:]\s*["']?(?!\[)[^\s"'\[]{8,}/gi, replacement: '[SECRET_REDACTED]' },
   { name: 'connection_string', regex: /(?:mongodb|postgres|mysql|redis|amqp):\/\/[^\s"']+/g, replacement: '[CONNECTION_STRING_REDACTED]' },
 ];
+
+/** In a content block: file bytes, addresses and type names. A cut inside them would break the block. */
+const NOT_TEXT = new Set(['type', 'data', 'blob', 'mimeType', 'uri']);
 
 export class OutputFilter {
   private patterns: FilterPattern[];
@@ -74,24 +78,30 @@ export class OutputFilter {
     return { text: result, filtered };
   }
 
+  /** Every text inside `value`, at any depth, except under the names in `skip`. */
+  filterEvery(value: unknown, skip?: Set<string>): { result: unknown; filtered: string[] } {
+    const hits = new Set<string>();
+    const result = mapText(value, (text) => {
+      const f = this.filterText(text);
+      f.filtered.forEach((name) => hits.add(name));
+      return f.text;
+    }, skip);
+    return { result, filtered: [...hits] };
+  }
+
+  /** A tool result: its content blocks (text, attached files, links) and its structured data. */
   filterResult(result: unknown): { result: unknown; filtered: string[] } {
-    if (!result || typeof result !== 'object') return { result, filtered: [] };
+    if (!isObject(result)) return { result, filtered: [] };
 
-    const allFiltered: string[] = [];
-    const obj = result as Record<string, unknown>;
-
-    // MCP tool results have content array
-    if (Array.isArray(obj['content'])) {
-      const content = obj['content'] as Array<Record<string, unknown>>;
-      for (const item of content) {
-        if (item['type'] === 'text' && typeof item['text'] === 'string') {
-          const { text, filtered } = this.filterText(item['text'] as string);
-          item['text'] = text;
-          allFiltered.push(...filtered);
-        }
-      }
-    }
-
-    return { result, filtered: [...new Set(allFiltered)] };
+    const content = this.filterEvery(result['content'], NOT_TEXT);
+    const structured = this.filterEvery(result['structuredContent']);
+    return {
+      result: {
+        ...result,
+        ...('content' in result && { content: content.result }),
+        ...('structuredContent' in result && { structuredContent: structured.result }),
+      },
+      filtered: [...new Set([...content.filtered, ...structured.filtered])],
+    };
   }
 }

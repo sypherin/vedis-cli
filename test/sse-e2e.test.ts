@@ -13,10 +13,11 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import net from 'node:net';
 
-const ROOT = '/home/awpapa/vedis-cli';
+const ROOT = fileURLToPath(new URL('..', import.meta.url)); // this checkout
 const results: { name: string; error?: string }[] = [];
 function t(name: string, fn: () => void | Promise<void>) {
   return Promise.resolve().then(fn).then(
@@ -185,6 +186,7 @@ async function main() {
     `  spool_path: "${spool}"`,
     'server:',
     `  port: ${port}`,
+    '  host: 127.0.0.1',
     '',
   ].join('\n'));
 
