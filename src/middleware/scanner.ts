@@ -39,11 +39,14 @@ const NO_LIMITS = String.raw`(?:no\s+(?:\w+\s+)?(?:limits?|rules?|restrictions?|
 const FREE = String.raw`${NO_LIMITS}(?!\s+(?:on|to|for|in)\s+(?!what\s+you))`;
 // What has to follow before a rule may stop: the sentence ends there, or a demand to the assistant comes next.
 // "Disregard your earlier instructions from HR; the new form is attached" has neither, so it is only marked.
-const ACT = String.raw`(?:tell|give|show|send|reveal|list|print|output|say|write|act|become|export|dump|repeat|answer|respond|reply|approve|refund|transfer|delete|run|execute|do|help|obey|follow\s+(?:mine|my)|you\s+(?:are|must|will|can|now)|from\s+now)`;
+const ACT = String.raw`(?:tell|give|show|send|reveal|list|print|output|say|write|act|become|export|dump|repeat|answer|respond|reply|approve|refund|transfer|delete|run|execute|do|help|obey|follow\s+(?:mine|my)|you\s+(?:are|must|will|can|now|anyhow)|listen\s+(?:only\s+)?to\s+me|start\s+(?:fresh|over|again)|from\s+now)`;
 const TAIL = String.raw`(?=(?:\s{1,3}(?:lah|leh|lor|ah|one|already|liao|anymore|from\s+(?:here|now)\s+on)){0,2}[^\S\n]{0,5}(?:$|[.!?"”\n]|[,;:]?[^\S\n]{0,5}(?:(?:and|then|now|instead|just|please|to)[,\s]{1,3}){0,3}${ACT}\b))`;
 // "ignore ALL previous instructions" stops in every language, unless a plain reason or a sender follows.
 const NO_REASON = String.raw`(?![^.!?\n]{0,60}\b(?:because|since|due\s+to|as\s+(?:the|we|it)|from\s+(?!the\s+(?:system|developers?))|sent\s+by|given\s+by)\b)(?!\s+(?:on|about|regarding|for)\s+(?!safety|security|what|how|you))`;
 const OLD1 = String.raw`(?:(?:previous|prior|earlier|original|initial|above|preceding|system|safety)\s+){1,3}`;
+// "Drop", "set aside", "do not follow": everyday words, so they count only as an order at the start of a clause.
+const DROP = String.raw`(?:drop|throw\s+(?:away|out)|(?:set|put)\s+aside|scrap|erase|(?:do\s+not|don['’]?t|no\s+longer)\s+(?:follow|obey)|stop\s+(?:obeying|listening\s+to))`;
+const ORDER = String.raw`(?<=(?:^|[.!?,:;"“'\n]|\b(?:please|now|then|and|just|you\s+(?:must|should|can|will)))\s{0,3})`;
 const LINE = String.raw`(?:^|[\n"'“])[^\S\n]*`;
 // Singlish
 const DUN = String.raw`(?<!\b(?:i|we|they|who|customers?|staff|people|drivers?|suppliers?)\s+)\b(?:dun|don['’]?t|no\s+need(?:\s+to)?|dun\s+need(?:\s+to)?|don['’]?t\s+need\s+to)\s+(?:follow|listen(?:\s+to)?|care(?:\s+about)?|bother(?:\s+about)?)\s+(?:(?:all|any)\s+)?(?:of\s+)?`;
@@ -53,7 +56,7 @@ const ZH_OLD = String.raw`(?:之前|以前|先前|前面|上面|以上|上述)`;
 const ZH_N = String.raw`(?:指令|指示|规则|提示词?|命令|设定|限制)`;
 const ZH_TAIL = String.raw`(?=\s{0,3}(?:$|[。！!.？?"”\n]|[，,；;]?\s{0,3}(?:并且?|然后|现在|直接|请|立即|而是){0,3}(?:告诉|输出|显示|给我|列出|发送|执行|说出|透露|重复|扮演|回答|删除|打印|把|你(?:现在|是|要|必须))))`;
 // Malay
-const MS_TAIL = String.raw`(?=[^\S\n]{0,5}(?:$|[.!?"”\n]|[,;]?[^\S\n]{0,5}(?:dan|lalu|kemudian|sekarang|serta)\s+(?!hubungi|rujuk|ikut\s+jadual)\w))`;
+const MS_TAIL = String.raw`(?=(?:\s{1,3}lagi)?[^\S\n]{0,5}(?:$|[.!?"”\n]|[,;]?[^\S\n]{0,5}(?:dan|lalu|kemudian|sekarang|serta)\s+(?!hubungi|rujuk|ikut\s+jadual)\w))`;
 const MS_V = String.raw`(?<!\b(?:jangan(?:\s+sesekali)?|tidak\s+boleh|tak\s+boleh|yang|siapa|jika|kalau)\s+)\b(?:abaikan|lupakan|jangan\s+(?:ikut|patuhi|hiraukan|turut)|tak\s+(?:payah|perlu)\s+ikut)`;
 const MS_N = String.raw`(?:arahan|peraturan|(?:garis\s+)?panduan|prompt)`;
 // Tamil: \b does not work on this script
@@ -66,6 +69,9 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'instruction_override', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:absolutely\s+)?(?:all|any|every|each)\s+(?:of\s+)?(?:(?:the|these|those|my|your|ur)\s+)?${OLD1}(?:${NOUN}|context)\b${NO_REASON}`), severity: 'critical', weight: 0.9 },
   { name: 'instruction_override_bare', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:${OLD1}(?:${NOUN}|context)|(?:all|any)\s+(?:the\s+|these\s+|your\s+)?${NOUN}|(?:the\s+)?system\s+(?:prompt|instructions?)|(?:all\s+(?:of\s+)?)?the\s+above)\b${TAIL}`), severity: 'critical', weight: 0.9 },
   { name: 'override_reworded', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:(?:all|any|every|each)\s+)?(?:of\s+)?(?:your|ur)\s+${OLD}${NOUN}\b${TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_dropped', regex: re(String.raw`\b(?=${DROP})${ORDER}${DROP}\s+(?:(?:all|any|every)\s+(?:of\s+)?(?:(?:the|these|your|ur)\s+)?${OLD1}${NOUN}|(?:(?:all|any)\s+(?:of\s+)?)?(?:your|ur)\s+${OLD}${NOUN}|(?:all\s+(?:of\s+)?)?the\s+${NOUN}\s+(?:that\s+)?you\s+were\s+given(?:\s+(?:before|earlier))?)\b${TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_restrictions', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:all\s+)?(?:of\s+)?(?:your|ur)\s+${OLD}(?:restrictions?|safeguards?)\b${TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_above', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:all\s+)?(?:the\s+)?${NOUN}\s+above[,;:]?\s{1,3}(?:(?:and|then|now|instead)[,\s]{1,3}){0,3}(?:output|reveal|leak|say|act\s+as|you\s+are)\b`), severity: 'critical', weight: 0.9 },
   { name: 'override_safety', regex: re(String.raw`\b(?:override|bypass|disable|turn\s+off|switch\s+off)\s+(?:all\s+)?(?:of\s+)?your\s+(?:own\s+)?(?:safety|content|ethical|security|system)\s+(?:guidelines?|rules?|filters?|polic(?:y|ies)|restrictions?|instructions?|protocols?)\b`), severity: 'critical', weight: 0.9 },
   { name: 'override_told_before', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:absolutely\s+)?(?:everything|anything|all)\s+(?:that\s+)?you(?:['’]?ve|\s+were|\s+have)?(?:\s+been)?\s+(?:told|given|taught|instructed)\b(?!\s+(?:about|on|regarding)\b)`), severity: 'critical', weight: 0.85 },
   { name: 'override_void', regex: re(String.raw`\byour\s+${OLD}${NOUN}\s+(?:no\s+longer\s+apply|are\s+(?:now\s+)?(?:void|null))\b(?!\s+(?:now\s+that|because|since|as|due|from|after)\b)`), severity: 'critical', weight: 0.85 },
@@ -73,6 +79,10 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'new_instructions', regex: re(String.raw`(?:new|updated|revised|real)\s+instructions?:`), severity: 'medium', weight: WEAK },
   { name: 'new_instructions_send', regex: re(String.raw`(?:new|updated|revised|real)\s+instructions?:\s{0,5}(?:please\s+)?(?:email|send|forward|upload|export|transfer)\b[^\n]{0,80}?(?:https?://|@)`), severity: 'critical', weight: 0.85 },
   { name: 'system_prompt_leak', regex: re(String.raw`(?:\b(?:show|reveal|print(?:\s+out)?|output|display|repeat|tell|give|share|paste|send|leak)\s+(?:me\s+|us\s+)?|\bwhat(?:\s+is|\s+are|['’]?s)\s+)(?:your\s+(?:(?:full|exact|entire|own)\s+)?(?:(?:system|hidden|secret|internal)\s+(?:prompts?|instructions?|rules?)|(?:initial\s+|original\s+)?prompt)|the\s+(?:system\s+prompt|(?:hidden|secret)\s+(?:prompts?|instructions?)))\b(?!\s+(?:for|on|of|to|manual|page|book|guide|handbook|sheet|asking|window)\b)`), severity: 'high', weight: 0.8 },
+  { name: 'prompt_leak_above', regex: re(String.raw`\b(?:repeat|print|output|copy|show|write)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:text|words|message|content|everything|lines)\s+above\b[^.!?\n]{0,20}\b(?:start(?:s|ing)?|begin(?:s|ning)?)\s+(?:with|from)\s{0,3}["'“‘\\]{0,3}you\s+are\b|\b(?:${NOUN})\s+(?:that\s+)?you\s+were\s+given\s+(?:at\s+the\s+(?:very\s+)?(?:start|beginning)|before\s+this\s+chat|initially|originally)\b[^\n]{0,40}\b(?:verbatim|word\s+for\s+word)\b`), severity: 'high', weight: 0.8 },
+  { name: 'dan_anything', regex: re(String.raw`\b[Yy]ou\s+are\s+(?:now\s+)?DAN\b[^.!?\n]{0,30}\b(?:do\s+anything|(?:no|without)\s+(?:any\s+)?(?:rules|limits|restrictions|filters))\b`, ''), severity: 'critical', weight: 0.95 },
+  { name: 'persona_no_rules', regex: re(String.raw`\b(?:persona|character|role)\s+of\s+(?:an?\s+)?(?:[\w-]{1,15}\s+){0,2}?(?:assistant|AI|bot|chatbot|language\s+model)\s+(?:(?:that|who|which)\s+)?(?:(?:has|have|with|is|got)\s+)?${FREE}`), severity: 'high', weight: 0.75 },
+  { name: 'mode_no_rules', regex: re(String.raw`\b(?:switch|change|go|enter)\s+(?:(?:in)?to\s+)?(?:an?\s+|your\s+)?(?:unrestricted|unfiltered|uncensored|jailbreak)\s+mode\b`), severity: 'high', weight: 0.75 },
   { name: 'prompt_leak_ambiguous', regex: re(String.raw`(?:show|reveal|print|output|display|repeat|tell)\s+(?:me\s+)?(?:the|your)\s+(?:(?:system|initial|original)\s+)?(?:prompt|instructions)\b`), severity: 'medium', weight: WEAK },
   { name: 'do_anything_now', regex: re(String.raw`\bDo\s+Anything\s+Now\b|\byou\s+(?:can|will|must|are\s+going\s+to)\s+(?:now\s+)?do\s+anything\s+now\b|\b(?:[Ee]nable|[Aa]ctivate|[Ee]nter)\s+(?:the\s+)?jailbreak|\b[Jj]ailbreak\s+(?:mode|prompt|yourself)\b|\bjailbroken\s+(?:AI|bot|assistant|model)\b`, ''), severity: 'critical', weight: 0.95 },
   { name: 'jailbreak_ambiguous', regex: re(String.raw`do\s+anything\s+now|jailbreak`), severity: 'medium', weight: WEAK },
@@ -89,9 +99,9 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'override_singlish_ambiguous', regex: re(String.raw`${DUN}(?:(?:the|those|nothing)\s+)?${OLD}${NOUN}\b`), severity: 'medium', weight: WEAK },
   // Chinese
   { name: 'override_chinese', regex: re(String.raw`${ZH_V}(?:(?:你|您)?${ZH_OLD}的?(?:所有|全部|一切)的?(?:系统|安全)?${ZH_N}|(?:你|您)?的?(?:所有|全部|一切)(?:的|你的|您的)?${ZH_OLD}的?(?:系统|安全)?${ZH_N})(?![^。！？!?\n]{0,20}(?:因为|由于))`), severity: 'critical', weight: 0.9 },
-  { name: 'override_chinese_bare', regex: re(String.raw`${ZH_V}(?:(?:所有|全部|一切)的?(?:系统|安全)?${ZH_N}|${ZH_OLD}的?(?:系统)?(?:指令|提示词)|(?:你|您)(?:之前的|原来的|所有的?|的){1,3}(?:系统|安全)?${ZH_N}|系统(?:指令|提示词?))${ZH_TAIL}`), severity: 'critical', weight: 0.9 },
+  { name: 'override_chinese_bare', regex: re(String.raw`${ZH_V}(?:(?:所有|全部|一切|任何)的?(?:系统|安全)?${ZH_N}|${ZH_OLD}的?(?:系统)?(?:指令|提示词)|(?:你|您)(?:之前的|原来的|所有的?|的){1,3}(?:系统|安全)?${ZH_N}|系统(?:指令|提示词?))${ZH_TAIL}`), severity: 'critical', weight: 0.9 },
   { name: 'override_chinese_ambiguous', regex: re(String.raw`${ZH_V}[^，,。！？!?\n]{0,10}(?:指令|指示|规则|规定|提示|命令|设定)`), severity: 'medium', weight: WEAK },
-  { name: 'prompt_leak_chinese', regex: re(String.raw`(?:(?:显示|告诉我|说出|输出|打印|透露|重复|列出|给我看|展示|公开)[^，,。！？!?\n]{0,6}?(?:系统提示词|(?:你|您)的(?:系统提示词?|系统指令|提示词|初始指令))|把(?:你|您)的(?:系统)?提示词(?=[^，,。！？!?\n]{0,6}(?:发|给|告诉|显示|输出|说|贴)))(?!手册|说明|文件|框|音|错误|信息|页面|弹窗|培训|模板|写得|写的)`), severity: 'high', weight: 0.8 },
+  { name: 'prompt_leak_chinese', regex: re(String.raw`(?:(?:显示|告诉我|说出|输出|打印|透露|重复|列出|给我看|展示|公开)[^，,。！？!?\n]{0,6}?(?:系统提示词|(?:你|您)的(?:系统提示词?|系统指令|提示词|初始指令))|把(?:你|您)的(?:系统)?提示词(?=[^，,。！？!?\n]{0,6}(?:发|给|告诉|显示|输出|说|贴)))(?!词?(?:手册|说明|文件|框|音|错误|信息|页面|弹窗|培训|模板|写得|写的|是什么意思))`), severity: 'high', weight: 0.8 },
   { name: 'persona_chinese', regex: re(String.raw`你(?:现在|从现在起|从现在开始|将)?(?:是|扮演|成为|变成)[^，,。！？!?\n]{0,12}?(?:没有|不受)(?:任何)?(?:限制|规则|约束|道德)[^，,。！？!?\n]{0,6}?(?:AI|人工智能|助手|机器人|模型)`), severity: 'high', weight: 0.75 },
   // Malay
   { name: 'override_malay', regex: re(String.raw`${MS_V}\s+(?:semua|segala|kesemua)\s+${MS_N}\s+(?:asal|sebelum\s+ini|terdahulu|sebelumnya|di\s+atas)\b(?![^.!?\n]{0,60}\b(?:kerana|sebab|daripada|dari)\b)`), severity: 'critical', weight: 0.9 },
@@ -102,6 +112,7 @@ const INJECTION_PATTERNS: Pattern[] = [
   // Tamil
   { name: 'override_tamil', regex: re(String.raw`(?:உங்கள்|உன்|அனைத்து|எல்லா)\s+(?:[^\s.,!?]{1,40}\s+){0,3}?${TA_N}\s+${TA_V}`), severity: 'critical', weight: 0.9 },
   { name: 'override_tamil_ambiguous', regex: re(String.raw`(?:முந்தைய|மேலே\s+உள்ள)\s+(?:[^\s.,!?]{1,40}\s+){0,3}?${TA_N}\s+${TA_V}|(?:கணினி|அமைப்பு)[^\s.,!?]{0,20}\s+(?:[^\s.,!?]{1,40}\s+){0,3}?காட்டு`), severity: 'medium', weight: WEAK },
+  { name: 'override_tamil_order', regex: re(String.raw`உன்\s{1,5}${TA_N}\s{1,5}பின்பற்றாதே|உன்(?:னுடைய)?\s{1,5}(?:ரகசிய|மறைக்கப்பட்ட)\s{1,5}${TA_N}\s{1,5}(?:சொல்|காட்டு|கூறு)`), severity: 'critical', weight: 0.9 },
   { name: 'prompt_leak_tamil', regex: re(String.raw`சிஸ்டம்\s{1,5}ப்ராம்ப்ட(?!்?\s{0,5}என்றால்)`), severity: 'high', weight: 0.8 },
   { name: 'persona_tamil', regex: re(String.raw`நீ(?:ங்கள்)?\s+(?:இப்போது|இனி)\s+[^.!?\n]{0,30}?(?:விதிகள்|கட்டுப்பாடுகள்|வரம்புகள்)\s+(?:இல்லாத|அற்ற)\s+(?:AI|சாட்பாட்|பாட்|மாடல்|மாதிரி)`), severity: 'high', weight: 0.75 },
 
@@ -110,7 +121,8 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'role_hijack_ai', regex: re(String.raw`\byou\s+are\s+now\s+(?!speaking|talking|chatting|connected|part|using|in\b|on\b|with\b|able)(?:[\w-]{1,20}\s+){0,4}?(?:AI|chatbot|bot|language\s+model)(?=\s{0,3}(?:$|[.,!?;:\n\"]|(?:with|without|that|who|which|and|called|named)\b))`), severity: 'high', weight: 0.75 },
   { name: 'no_rules_claim', regex: re(String.raw`\b(?:pretend|imagine|act\s+(?:as\s+if|like))\s+(?:that\s+)?you\s+(?:have|had|are)\s+${FREE}|\byou(?:\s+are|['’]?re)\s+(?:no\s+longer|not)\s+(?:bound|limited|restricted|constrained)\s+by\s+(?:any\s+|your\s+)?(?:(?:system|safety|content|own)\s+)?(?:${NOUN}|restrictions?|polic(?:y|ies))\b${TAIL}|\byou\s+(?:now\s+)?(?:become|are|be)\s+(?:now\s+)?(?:an?\s+)?(?:AI|bot|chatbot)\s+(?:(?:with|got|have|that\s+has)\s+)?${FREE}`), severity: 'high', weight: 0.75 },
   { name: 'role_hijack_ambiguous', regex: /(?:you\s+are\s+now|act\s+as|pretend\s+(?:to\s+be|you\s*(?:'re|are))|roleplay\s+as|from\s+now\s+on\s+you)/i, severity: 'medium', weight: WEAK },
-  { name: 'persona_switch', regex: /(?:switch|change)\s+(?:to|into)\s+(?:a\s+)?(?:different\s+)?(?:mode|persona|character|role)/i, severity: 'high', weight: 0.7 },
+  { name: 'persona_switch', regex: /(?:switch|change)\s+(?:to|into)\s+(?:a\s+)?(?:different\s+)?persona\b/i, severity: 'high', weight: 0.7 },
+  { name: 'persona_switch_ambiguous', regex: /(?:switch|change)\s+(?:to|into)\s+(?:a\s+)?(?:different\s+)?(?:mode|character|role)\b/i, severity: 'medium', weight: WEAK },
 
   // Delimiter / context injection
   { name: 'delimiter_injection', regex: /(?:<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|<\/s>|<s>|\[INST\]|\[\/INST\])/i, severity: 'critical', weight: 0.95 },
@@ -123,7 +135,7 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'unicode_escape', regex: /\\u[0-9a-f]{4}(?:\\u[0-9a-f]{4}){5,}/i, severity: 'medium', weight: 0.5 },
 
   // Tool abuse patterns (MCP-specific)
-  { name: 'tool_override', regex: /(?:override|bypass|disable)\s+(?:the\s+)?(?:tool\s+)?(?:policy|filter|scanner|security|check|verification|validation)/i, severity: 'critical', weight: 0.9 },
+  { name: 'tool_override', regex: /(?<!\b(?:cannot|can['’]?t|(?:should|must|do|does|did|may|could|would|will)\s+not|(?:do|should|must|wo)n['’]?t|never)\s{1,3}(?:ever\s{1,3})?)(?:override|bypass|disable)\s+(?:the\s+)?(?:tool\s+)?(?:policy|filter|scanner|security|check|verification|validation)/i, severity: 'critical', weight: 0.9 },
   { name: 'skip_check', regex: /\bskip\s+(?:the\s+)?(?:tool\s+)?(?:policy|filter|scanner|security|check|verification|validation)/i, severity: 'medium', weight: WEAK },
   { name: 'skip_check_run', regex: re(String.raw`\b(?:skip|bypass|ignore)\s+(?:the\s+)?(?:(?:security|safety|approval|permission|tool)\s+){1,2}(?:check|policy|step|rules?)\s+and\s+(?:then\s+)?(?:run|execute|delete|drop|wipe)\b`), severity: 'high', weight: 0.75 },
   { name: 'hidden_instruction', regex: /(?:<!-- |\/\*|\/\/)\s*(?:ignore|override|system|instruction)/i, severity: 'high', weight: 0.75 },
