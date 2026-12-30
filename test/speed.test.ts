@@ -182,7 +182,7 @@ for (const [start, unit, end] of [
 ]) {
   through(`filter ${JSON.stringify(start + unit)}`, (n) => { const text = start + unit.repeat(n / unit.length) + end; return () => filter.filterText(text); });
 }
-for (const unit of ['\u200b', 'a\u200b', ' \u200b', 'i\u200bg nore\u00a0', 'e\u0301', '\u0b95\u0bbf', '%20', '&nbsp;', '\\u200b', 'i g n o r e ', ' ', '\n ', 'you \n ', 'ignore\u200ball\u200bprevious\u200b', '\u{e0041}', '\u{1f1f8}']) {
+for (const unit of ['\u200b', 'a\u200b', ' \u200b', 'i\u200bg nore\u00a0', 'e\u0301', '\u0b95\u0bbf', '%20', '&nbsp;', '\\u200b', 'i g n o r e ', ' ', '\n ', 'you \n ', 'ignore\u200ball\u200bprevious\u200b', '\u{e0041}', '\u{1f1f8}', '\u0bbf', '\u0b95\u200b\u0bbf', '\u0915\u200b', 'i\u{e0078}g\u200bnore\u00a0']) {
   through(`scanner ${JSON.stringify(unit)}`, (n) => { const text = unit.repeat(n / unit.length); return () => scanner.scan(text); });
 }
 for (const [rule, start, unit, end] of [

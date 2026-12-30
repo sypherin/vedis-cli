@@ -27,32 +27,56 @@ const SPACE_CODES = '%(?:20|09|0[aAdD]|[cC]2%[aA]0)|&(?:nbsp|#(?:32|160|[xX](?:2
 const TAGS = String.raw`\u{e0020}-\u{e007e}`; // a second, invisible set of the keyboard's characters
 const STYLED = String.raw`\u02b0-\u02b8\u1d2c-\u1d6a\u2070-\u209c\u2100-\u214f\u2460-\u24ff\ufb00-\ufb06\uff01-\uff9f\uffa1-\uffef\u{1d400}-\u{1d7ff}\u{1f110}-\u{1f149}`;
 const CAPITALS = [0x1f150, 0x1f170, 0x1f1e6]; // white on black in a circle, in a square, and the letters flags are made of
-// Not a letter, number, punctuation mark, symbol or ordinary space; or one of those that shows nothing. The Tamil
-// rules need the marks of that script, so these are unseen only where no Tamil stands before them.
-const UNSEEN = String.raw`[^\p{L}\p{N}\p{P}\p{S}\p{Script=Tamil} \t\n\r]|[\p{Default_Ignorable_Code_Point}\u2800\ufffc]|(?<!\p{Script=Tamil})(?=\p{Script=Tamil})\p{M}`;
+// Not a letter, number, punctuation mark, symbol or ordinary space; or one of those that shows nothing.
+const UNSEEN = String.raw`[^\p{L}\p{N}\p{P}\p{S} \t\n\r]|[\p{Default_Ignorable_Code_Point}\u2800\ufffc]`;
+// These alphabets write vowels and tones as marks. A mark after a letter of its own alphabet is part of the word.
+const WITH_MARKS = 'Tamil Devanagari Bengali Thai Arabic Gurmukhi Gujarati Oriya Telugu Kannada Malayalam Sinhala Lao Myanmar Khmer Tibetan Hebrew'.split(' ');
+const MARKS = WITH_MARKS.map((name) => String.raw`\p{scx=${name}}`)
+  .map((own) => ({ letter: new RegExp(String.raw`(?=\p{L})${own}`, 'u'), mark: new RegExp(String.raw`(?=\p{M})(?!\p{Default_Ignorable_Code_Point})${own}`, 'u') }));
 const LETTERS = String.raw`[${TAGS}${STYLED}\u{1f150}-\u{1f189}\u{1f1e6}-\u{1f1ff}]`;
 const ODD = new RegExp(String.raw`\\{1,8}u[\da-fA-F]{4}|${SPACE_CODES}|[${SPACES}]|${LETTERS}|${UNSEEN}`, 'gu');
 const IS_SPACE = new RegExp(`^(?:${SPACE_CODES}|[${SPACES}])$`, 'u'), IS_LETTER = new RegExp(`^${LETTERS}$`, 'u'), IS_UNSEEN = new RegExp(`^(?:${UNSEEN})$`, 'u');
 
-/** What an odd character stands for; `gap` for one that cannot be seen. */
-function plain(c: string, gap: string): string {
-  if (c.startsWith('\\')) return plain(String.fromCharCode(parseInt(c.slice(-4), 16)), gap);
+/** What an odd character stands for; nothing for one that cannot be seen. */
+function plain(c: string): string {
   if (IS_SPACE.test(c)) return ' ';
-  if (!IS_LETTER.test(c)) return IS_UNSEEN.test(c) ? gap : c;
+  if (!IS_LETTER.test(c)) return IS_UNSEEN.test(c) ? '' : c;
   const code = c.codePointAt(0)!;
   if (code >= 0xe0000) return String.fromCodePoint(code - 0xe0000);
   const first = CAPITALS.find((f) => code >= f && code < f + 26);
   return first ? String.fromCharCode(65 + code - first) : c.normalize('NFKC');
 }
 
+/**
+ * Reads the odd characters of one text in their order: `gap` for each that cannot be seen. A mark that belongs to
+ * the letter before it stays, also when something unseen stands between the two. The invisible keyboard characters
+ * are read as text, or with `skipTags` as something unseen: a whole sentence can be hidden in them, or one in a word.
+ */
+function readOdd(gap: string, skipTags: boolean): (found: string, at: number, text: string) => string {
+  let end = 0;
+  let own: (typeof MARKS)[number] | undefined; // the alphabet of the last letter, if it writes marks
+  const after = (c: string): void => {
+    if (!own?.letter.test(c)) own = c < '\u0590' ? undefined : MARKS.find(({ letter }) => letter.test(c));
+  };
+  return (found, at, text) => {
+    if (at > end) after(text[at - 1]);
+    end = at + found.length;
+    const c = found.startsWith('\\') ? String.fromCharCode(parseInt(found.slice(-4), 16)) : found;
+    if (own?.mark.test(c)) return c;
+    const seen = skipTags && c.codePointAt(0)! >= 0xe0000 ? '' : plain(c);
+    if (seen && seen !== ' ') after(seen);
+    return seen || gap;
+  };
+}
+
 /** A text to hold against the rules, and where a place in it is in the text that came. */
 interface Reading { text: string; place: (index: number) => number; loose?: boolean }
 
-function reread(from: Reading, what: RegExp, as: (found: string) => string): Reading {
+function reread(from: Reading, what: RegExp, as: (found: string, at: number, text: string) => string): Reading {
   const moved: number[] = []; // in pairs: from this place on, so much further in the text before
   let by = 0;
   const text = replaceEach(from.text, what, ({ 0: found, index: at }) => {
-    const to = as(found);
+    const to = as(found, at, from.text);
     if (to.length !== found.length) moved.push(at - by + to.length, (by += found.length - to.length));
     return to;
   });
@@ -66,33 +90,35 @@ function reread(from: Reading, what: RegExp, as: (found: string) => string): Rea
 
 /**
  * The ways to read a text: as it came; when it has odd characters also with the unseen ones taken out
- * ("ig|nore") and with a space for each of them ("ignore|all"); and one in which spaces do not count, for
- * texts that mix the two. That last one goes with the loose form of the rules.
+ * ("ig|nore") and with a space for each of them ("ignore|all"); and one for texts that mix the two, which goes
+ * with the loose form of the rules.
  */
 function readings(input: string): Reading[] {
   const all: Reading[] = [{ text: normalise(input), place: (i) => i }];
   if (all[0].text.search(ODD) >= 0) {
-    for (const gap of ['', ' ']) {
-      const reading = reread(all[0], ODD, (c) => plain(c, gap));
+    const tags = /[\u{e0020}-\u{e007e}]/u.test(input);
+    for (const gap of ['', ' ']) for (const skipTags of tags ? [true, false] : [false]) {
+      const reading = reread(all[0], ODD, readOdd(gap, skipTags));
       if (all.every((r) => r.text !== reading.text)) all.push(reading);
     }
   }
   let spaces = all[all.length - 1];
   // In pieces: one repeat over a run of millions of spaces can use up the room that regular expressions have.
   while (/\s\s/.test(spaces.text)) spaces = reread(spaces, /\s{2,1000}/g, (run) => (run.includes('\n') ? '\n' : ' '));
+  spaces = reread(spaces, / (?=\p{M})/gu, () => ''); // no word begins with a mark
   return [...all, { ...spaces, loose: true }];
 }
 
 /**
- * A rule in which spaces do not count: one may stand after every letter, and none has to stand between words.
+ * A rule in which spaces inside words do not count: one may stand after every letter. Between words there still has
+ * to be one, else the program names disableFilter and ignoreAllRules would be attacks.
  * "Any word may stand here" is taken out, else "act as normal rules" would be "no", a word, "rules".
  */
 function loosen({ source, flags }: RegExp): RegExp {
   const token = /\\u[\da-f]{4}|\\.|(?:\p{L}\p{M}*|\[\p{L}+\](?![+*{]))\??|\[(?:\\.|[^\]\\])*\]|\(\?(?:<?[=!]|:)|\{[\d,]+\}|[^]/giu;
   const loose = source
     .replaceAll(String.raw`(?:\w+\s+)?`, '')
-    .replace(/(?<!\]\{[\d,]+\})\\s\+/g, String.raw`\s*`)
-    .replace(/\\s\{1,/g, String.raw`\s{0,`)
+    .replace(/(?<!\]\{[\d,]+\})\\s(?:\+|\{1,\d\})/g, String.raw`(?:$&|(?<=\s))`) // the letter before may have taken the space
     .replace(token, (t) => {
       if (!/^(?:\p{L}|\[\p{L}+\]\??$)/u.test(t)) return t;
       const letter = t.replace('?', '');
