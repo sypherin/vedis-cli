@@ -8,7 +8,8 @@ export class RateLimiter {
     this.maxPerMinute = config?.requestsPerMinute ?? 120;
   }
 
-  allow(): boolean {
+  /** Room for `count` more messages? If so they count; if not, none of them does. */
+  allow(count = 1): boolean {
     if (this.maxPerMinute <= 0) return true;
 
     const now = Date.now();
@@ -17,11 +18,11 @@ export class RateLimiter {
     // Prune old entries
     this.timestamps = this.timestamps.filter(t => t > windowStart);
 
-    if (this.timestamps.length >= this.maxPerMinute) {
+    if (this.timestamps.length + count > this.maxPerMinute) {
       return false;
     }
 
-    this.timestamps.push(now);
+    for (let i = 0; i < count; i++) this.timestamps.push(now);
     return true;
   }
 }

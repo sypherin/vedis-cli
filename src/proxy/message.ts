@@ -2,36 +2,39 @@ import { StringDecoder } from 'node:string_decoder';
 import { stripVTControlCharacters } from 'node:util';
 import type { JsonRpcMessage } from '../types.js';
 
+/** The longest message, in characters, that is held while its end has not arrived yet. */
+export const MAX_LINE = 32 * 1024 * 1024;
+
 /**
  * MCP stdio transport uses newline-delimited JSON-RPC messages.
- * This handles parsing and serialization.
+ * This handles parsing and serialization. After a line over the limit nothing more is read: which call it
+ * answered cannot be known, so `tooLong` has to end the connection.
  */
 export class MessageParser {
   private buffer = '';
+  private over = false;
   private decoder = new StringDecoder('utf8'); // a chunk can end in the middle of a character
-  private callback: (msg: JsonRpcMessage) => void;
 
-  constructor(callback: (msg: JsonRpcMessage) => void) {
-    this.callback = callback;
-  }
+  constructor(private callback: (msg: JsonRpcMessage, length: number) => void, private tooLong: () => void, private max = MAX_LINE) {}
 
   feed(chunk: Buffer): void {
-    const text = this.decoder.write(chunk);
-    const end = text.lastIndexOf('\n');
-    if (end < 0) { this.buffer += text; return; }
-    const lines = (this.buffer + text.slice(0, end)).split('\n');
-    // Keep the last (possibly incomplete) line in the buffer
-    this.buffer = text.slice(end + 1);
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const msg = JSON.parse(trimmed) as JsonRpcMessage;
-        this.callback(msg);
-      } catch {
-        // Skip non-JSON lines (could be stderr bleed or headers)
+    if (this.over) return;
+    const parts = this.decoder.write(chunk).split('\n');
+    for (let i = 0; i < parts.length; i++) {
+      this.buffer += parts[i];
+      if (this.buffer.length > this.max) {
+        this.over = true;
+        this.buffer = '';
+        this.tooLong();
+        return;
       }
+      if (i === parts.length - 1) return; // the last line has no end yet
+      const line = this.buffer.trim();
+      this.buffer = '';
+      if (!line) continue;
+      let msg: JsonRpcMessage;
+      try { msg = JSON.parse(line) as JsonRpcMessage; } catch { continue; } // not JSON: could be stderr bleed or headers
+      try { this.callback(msg, line.length); } catch (e) { console.error(`[vedis] WARNING: a message could not be handled and was dropped: ${oneLine(String(e), 200)}`); }
     }
   }
 }
@@ -51,6 +54,11 @@ export function oneLine(text: string, max = 80): string {
 
 export function isRequest(msg: unknown): boolean {
   return isObject(msg) && 'method' in msg && 'id' in msg;
+}
+
+/** How many messages of this one count for the rate limit: everything inside a batch does. */
+export function requestsIn(msg: unknown): number {
+  return Array.isArray(msg) ? msg.length : isRequest(msg) ? 1 : 0;
 }
 
 export function isNotification(msg: unknown): boolean {
@@ -74,9 +82,14 @@ export function mapText(value: unknown, fn: (text: string, key: string) => strin
 
 /** Every text in `value`, field names and numbers too, but no file bytes. */
 export function allTexts(value: unknown): string[] {
-  if (Array.isArray(value)) return value.flatMap(allTexts);
-  if (isObject(value)) return Object.entries(value).flatMap(([k, v]) => (isBytes(value, k) ? [k] : [k, ...allTexts(v)]));
-  return value === null || value === undefined ? [] : [String(value)];
+  const found: string[] = [];
+  const add = (v: unknown): void => {
+    if (Array.isArray(v)) v.forEach(add);
+    else if (isObject(v)) for (const [k, inner] of Object.entries(v)) { found.push(k); if (!isBytes(v, k)) add(inner); }
+    else if (v !== null && v !== undefined) found.push(String(v));
+  };
+  add(value);
+  return found;
 }
 
 /**

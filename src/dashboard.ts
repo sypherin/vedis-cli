@@ -315,6 +315,7 @@ async function pollLogs() {
   try {
     const res = await fetch('/api/logs?limit=20');
     const logs = await res.json();
+    if (res.status === 403) document.getElementById('logCount').textContent = logs.error;
     if (!Array.isArray(logs) || logs.length === 0) return;
     document.getElementById('logCount').textContent = logs.length + ' entries';
     const body = document.getElementById('logBody');

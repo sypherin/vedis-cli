@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -7,15 +7,39 @@ import { readFileSync } from 'node:fs';
 import chalk from 'chalk';
 
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8'));
-import { MessageParser, serializeMessage, isRequest, relayLines } from './message.js';
+import { MAX_LINE, MessageParser, serializeMessage, isRequest, oneLine, relayLines, requestsIn } from './message.js';
 import type { JsonRpcMessage, JsonRpcRequest, VedisConfig, AuditEntry } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
 import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { Forwarder } from './forwarder.js';
-import { errorFor, Guard, type Link } from './guard.js';
+import { errorFor, Guard, MAX_HELD, MAX_HELD_BYTES, newLink, type Link } from './guard.js';
 import { getDashboardHTML } from '../dashboard.js';
 import { getLandingHTML } from '../landing.js';
+
+/** The longest message a client can post, and how many bytes of one session can be on their way in at once. */
+const MAX_BODY = 1024 * 1024;
+const MAX_READING = 16 * MAX_BODY;
+/** Every session runs its own tool server. More can be allowed with `server.maxSessions`. */
+const MAX_SESSIONS = 20;
+
+const errorBody = (message: string) => ({ jsonrpc: '2.0', id: null, error: { code: -32000, message } });
+
+/** An address that only this machine itself can reach. */
+const isLoopback = (address: string): boolean => /^(?:localhost|(?:::ffff:)?127(?:\.\d{1,3}){3}|::1)$/i.test(address);
+
+/** Asked on this machine itself: not from another one, not through a relay, and not under a name that somebody else's web page gave it. */
+function fromHere(req: IncomingMessage): boolean {
+  const name = (req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  return isLoopback(req.socket.remoteAddress ?? '') && isLoopback(name)
+    && !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'cf-connecting-ip', 'via'].some((h) => h in req.headers);
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
 
 /**
  * Upstream abstraction — either a spawned child process or an HTTP URL endpoint.
@@ -29,6 +53,7 @@ interface UpstreamHandle {
 interface Session extends Link {
   upstream: UpstreamHandle;
   res: ServerResponse;
+  reading: number; // bytes of posts that are still arriving
 }
 
 export class SSEServer {
@@ -69,7 +94,12 @@ export class SSEServer {
 
   start(): void {
     const port = this.config.server?.port ?? parseInt(process.env['PORT'] ?? '8080', 10);
-    const host = this.config.server?.host ?? '0.0.0.0';
+    const host = this.config.server?.host || '127.0.0.1';
+    const most = this.config.server?.maxSessions;
+    if (most !== undefined && !(Number.isInteger(most) && most > 0)) {
+      console.error(chalk.red('[vedis] server.maxSessions has to be a whole number above 0'));
+      process.exit(1);
+    }
 
     const server = createServer((req, res) => this.handleRequest(req, res));
 
@@ -98,6 +128,7 @@ export class SSEServer {
 
     server.listen(port, host, () => {
       console.error(chalk.blue(`[vedis] SSE server listening on ${host}:${port}`));
+      if (!isLoopback(host)) console.error(chalk.yellow('[vedis] WARNING: other machines can reach this address and there is no login. Everybody who can reach it can use your tools.'));
       console.error(chalk.blue(`[vedis] Scanner: ${this.config.scanner?.enabled ? 'ON' : 'OFF'} | Policy: ${this.config.policy?.tools ? 'ON' : 'OFF'} | Filter: ${this.config.filter?.enabled ? 'ON' : 'OFF'}`));
     });
   }
@@ -167,6 +198,8 @@ export class SSEServer {
 
     // Dashboard API: recent audit logs
     if (url.pathname === '/api/logs') {
+      res.removeHeader('Access-Control-Allow-Origin'); // not for other web pages either
+      if (!fromHere(req)) return sendJson(res, 403, { error: 'The log can only be read on the machine Vedis runs on' });
       const limit = parseInt(url.searchParams.get('limit') ?? '20', 10);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(this.recentLogs.slice(-limit).reverse()));
@@ -206,18 +239,16 @@ export class SSEServer {
     res.end(JSON.stringify({ error: 'Not found' }));
   }
 
-  private readBody(req: IncomingMessage, maxBytes: number = 1_048_576): Promise<string> {
+  /** The body as text, or null when it is over `maxBytes`: the rest is read and thrown away, so the sender still gets an answer. */
+  private readBody(req: IncomingMessage, maxBytes: number): Promise<string | null> {
     return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = []; // joined before decoding: a chunk can end in the middle of a character
+      let chunks: Buffer[] = []; // joined before decoding: a chunk can end in the middle of a character
       let size = 0;
       req.on('data', (chunk: Buffer) => {
         size += chunk.byteLength;
-        if (size > maxBytes) {
-          req.destroy();
-          reject(new Error('Body too large'));
-          return;
-        }
-        chunks.push(chunk);
+        if (size <= maxBytes) return void chunks.push(chunk);
+        chunks = [];
+        resolve(null);
       });
       req.on('end', () => resolve(Buffer.concat(chunks).toString()));
       req.on('error', reject);
@@ -227,6 +258,7 @@ export class SSEServer {
   private async handleAPIScan(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const body = await this.readBody(req, 102_400); // 100KB max for scan
+      if (body === null) return sendJson(res, 413, { error: 'Request body too large (max 100KB)' });
       const { text } = JSON.parse(body) as { text: string };
       if (!text) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -238,10 +270,8 @@ export class SSEServer {
       if (result.blocked) this.statsCounter.blocked++;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
-    } catch (err) {
-      const msg = err instanceof Error && err.message === 'Body too large' ? 'Request body too large (max 100KB)' : 'Invalid JSON body';
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: msg }));
+    } catch {
+      sendJson(res, 400, { error: 'Invalid JSON body' });
     }
   }
 
@@ -262,7 +292,7 @@ export class SSEServer {
   private spawnProcessUpstream(
     sessionId: string,
     command: string,
-    onMessage: (msg: JsonRpcMessage) => void,
+    onMessage: (msg: JsonRpcMessage, length: number) => void,
     onEnd: (why: string, detail?: string, child?: ChildProcess) => void,
   ): UpstreamHandle {
     const { args = [], env } = this.config.upstream;
@@ -276,11 +306,8 @@ export class SSEServer {
     if (!child.stdin || !child.stdout) throw new Error('no connection to its input and output');
     child.stdin.on('error', (err) => onEnd('the tool server stopped reading', err.message, child));
 
-    const parser = new MessageParser(onMessage);
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      parser.feed(chunk);
-    });
+    const parser = new MessageParser(onMessage, () => onEnd('the tool server sent a message that is too long', `over ${MAX_LINE} characters`, child));
+    child.stdout.on('data', (chunk: Buffer) => parser.feed(chunk));
 
     relayLines(child.stderr, (line) => console.error(chalk.gray(`[tool server ${sessionId.slice(0, 8)}] ${line}`)));
 
@@ -288,7 +315,8 @@ export class SSEServer {
 
     return {
       send(msg: JsonRpcMessage) {
-        child.stdin!.write(serializeMessage(msg));
+        if (child.stdin!.writableLength > MAX_HELD_BYTES) onEnd('the tool server does not read what it is sent', '', child);
+        else child.stdin!.write(serializeMessage(msg));
       },
       close() {
         child.kill();
@@ -303,54 +331,79 @@ export class SSEServer {
    */
   private createUrlUpstream(
     upstreamUrl: string,
-    onMessage: (msg: JsonRpcMessage) => void,
+    onMessage: (msg: JsonRpcMessage, length: number) => void,
     onFail: (msg: JsonRpcMessage) => void,
   ): UpstreamHandle {
     const parsedUrl = new URL(upstreamUrl);
     const doRequest = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest;
+    let sending = 0; // bytes of what is on its way there, and of what is on its way back
+    let coming = 0;
+    const open = new Set<ClientRequest>();
 
     return {
       send(msg: JsonRpcMessage) {
         const body = JSON.stringify(msg);
+        const size = Buffer.byteLength(body);
+        // Whatever happens, this ends once: with the answer passed on, or with onFail.
+        let over = false;
+        let req: ClientRequest | undefined;
+        const end = (why: string, answer?: () => void) => {
+          if (over) return;
+          over = true;
+          sending -= size;
+          if (req) open.delete(req);
+          answer?.();
+          if (why) console.error(chalk.red(`[vedis] Upstream URL: ${why}`));
+          onFail(msg); // no answer to this request came: its sender hears that
+        };
+        sending += size;
+        if (open.size >= MAX_HELD || (sending > size && sending > MAX_HELD_BYTES)) return end('too much is on its way there already');
         const opts = {
           method: 'POST',
           hostname: parsedUrl.hostname,
           port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
           path: parsedUrl.pathname + parsedUrl.search,
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(body),
-          },
+          headers: { 'Content-Type': 'application/json', 'Content-Length': size },
         };
 
-        const req = doRequest(opts, (res) => {
+        req = doRequest(opts, (res) => {
           const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('error', () => onFail(msg)); // cut off halfway
+          let got = 0;
+          res.on('data', (chunk: Buffer) => {
+            got += chunk.length;
+            coming += chunk.length;
+            chunks.push(chunk);
+            if (coming <= MAX_LINE) return;
+            end(`more than ${MAX_LINE} bytes of answers are arriving at once`);
+            res.destroy();
+          });
+          res.on('close', () => {
+            coming -= got;
+            end('its answer was cut off');
+          });
+          res.on('error', () => {}); // 'close' follows
           res.on('end', () => {
-            const data = Buffer.concat(chunks).toString();
-            if (!data.trim()) return; // no response body (e.g. notifications)
-            let parsed: JsonRpcMessage;
+            const text = Buffer.concat(chunks).toString();
+            const status = `status ${res.statusCode}`;
+            let answer: JsonRpcMessage;
             try {
-              parsed = JSON.parse(data) as JsonRpcMessage;
+              answer = JSON.parse(text) as JsonRpcMessage;
             } catch {
-              console.error(chalk.red(`[vedis] Upstream URL answered with something that is not JSON (status ${res.statusCode})`));
-              return onFail(msg);
+              // An empty body is right for a notification, and no answer to a request.
+              return end(isRequest(msg) || text.trim() ? `${text.trim() ? 'answered with something that is not JSON' : 'gave an empty answer'} (${status})` : '');
             }
-            onMessage(parsed);
+            end('', () => onMessage(answer, text.length));
           });
         });
 
-        req.on('error', (err) => {
-          console.error(chalk.red(`[vedis] Upstream URL error: ${err.message}`));
-          onFail(msg);
-        });
+        open.add(req);
+        req.on('error', (err) => end(err.message));
 
         req.write(body);
         req.end();
       },
       close() {
-        // No persistent connection to tear down for HTTP mode
+        for (const req of open) req.destroy(); // nobody is left to hear the answer
       },
     };
   }
@@ -363,6 +416,12 @@ export class SSEServer {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'No upstream configured — set upstream.command or upstream.url' }));
       return;
+    }
+
+    const most = this.config.server?.maxSessions ?? MAX_SESSIONS;
+    if (this.sessions.size >= most) {
+      console.error(chalk.red(`[vedis] Refused a session: ${most} are open already (server.maxSessions)`));
+      return sendJson(res, 503, { error: `Vedis: ${most} sessions are open already, try again later` });
     }
 
     // SSE headers — sent before spawning so the client gets a fast connection
@@ -379,21 +438,22 @@ export class SSEServer {
 
     // Build the session shell first so callbacks can reference it
     const session: Session = {
-      id: sessionId,
+      ...newLink(sessionId),
       upstream: null as unknown as UpstreamHandle, // set below
       res,
-      eventTag: sessionId.slice(0, 8),
-      eventSeq: 0,
-      pending: new Map(),
-      turn: Promise.resolve(),
-      given: Promise.resolve(),
-      ended: false,
-      asks: [],
-      toClient: (msg) => { if (!res.writableEnded) res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`); },
+      reading: 0,
+      toClient: (msg) => {
+        if (res.writableEnded || res.destroyed) return;
+        if (res.writableLength > MAX_HELD_BYTES) {
+          res.destroy(); // what waits for this client is dropped, else it would stay in memory
+          return this.endSession(session, 'the client does not read what it is sent');
+        }
+        res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
+      },
       toServer: (msg) => session.upstream.send(msg),
     };
 
-    const onMessage = (msg: JsonRpcMessage) => { void this.guard.fromServer(session, msg); };
+    const onMessage = (msg: JsonRpcMessage, length: number) => { void this.guard.fromServer(session, msg, length); };
     const onEnd = async (why: string, detail?: string, child?: ChildProcess) => {
       if (child) {
         if (session.ended) return; // the first reason counts
@@ -408,7 +468,9 @@ export class SSEServer {
       session.upstream = url
         ? this.createUrlUpstream(url, onMessage, (msg) => {
           const id = isRequest(msg) ? (msg as JsonRpcRequest).id : undefined;
-          if (id !== undefined && session.pending.delete(id)) session.toClient(errorFor(id, -32000, 'Vedis: the tool server gave no answer'));
+          if (id === undefined || !session.pending.delete(id)) return;
+          console.error(chalk.red(`[vedis] Session ${session.eventTag}: no answer to ${oneLine((msg as JsonRpcRequest).method)}`));
+          session.toClient(errorFor(id, -32000, 'Vedis: the tool server gave no answer'));
         })
         : this.spawnProcessUpstream(sessionId, command!, onMessage, onEnd);
     } catch (err) {
@@ -426,38 +488,40 @@ export class SSEServer {
     console.error(chalk.yellow(`[vedis] Session ${session.id.slice(0, 8)} ended: ${why}${detail && ` (${detail})`}`));
     this.guard.giveUp(session, why);
     if (!session.res.writableEnded) session.res.end(`event: close\ndata: ${why}\n\n`);
+    setTimeout(() => session.res.destroy(), 5000).unref(); // a client that does not read would keep it in memory
     session.upstream?.close();
   }
 
-  private handleMessage(url: URL, req: IncomingMessage, res: ServerResponse): void {
-    const sessionId = url.searchParams.get('sessionId');
+  private async handleMessage(url: URL, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const session = this.sessions.get(url.searchParams.get('sessionId') ?? '');
+    if (!session) return sendJson(res, 404, { error: 'Session not found' });
 
-    if (!sessionId || !this.sessions.has(sessionId)) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Session not found' }));
-      return;
+    // The size it says it has; without one, the most it can be.
+    const size = Math.min(Number(req.headers['content-length'] ?? MAX_BODY) || 0, MAX_BODY);
+    if (session.reading > 0 && session.reading + size > MAX_READING) {
+      console.error(chalk.red(`[vedis] Session ${session.eventTag}: refused a message, too many are arriving at once`));
+      return sendJson(res, 503, errorBody('Vedis: too many messages are arriving at once, try again later'));
     }
-
-    const session = this.sessions.get(sessionId)!;
-
-    this.readBody(req).then(async (body) => {
-      const msg = JSON.parse(body) as unknown;
-      await this.handleClientMessage(session, msg, res);
-    }).catch((err) => {
-      if (res.headersSent) return;
-      const msg = err instanceof Error && err.message === 'Body too large' ? 'Request body too large' : 'Invalid JSON';
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: msg }));
-    });
-  }
-
-  private async handleClientMessage(session: Session, msg: unknown, res: ServerResponse): Promise<void> {
-    if (isRequest(msg) && !this.rateLimiter.allow()) {
-      res.writeHead(429, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Rate limit exceeded' }));
-      return;
+    session.reading += size;
+    let body: string | null;
+    try {
+      body = await this.readBody(req, MAX_BODY);
+    } catch { // the sender has left
+      return void res.destroy();
+    } finally {
+      session.reading -= size;
     }
-    await this.guard.fromClient(session, msg);
+    if (body === null) {
+      console.error(chalk.red(`[vedis] Session ${session.eventTag}: refused a message over ${MAX_BODY} bytes`));
+      return sendJson(res, 413, errorBody(`Vedis: this message is over ${MAX_BODY} bytes`));
+    }
+    let msg: unknown;
+    try { msg = JSON.parse(body); } catch { return sendJson(res, 400, { error: 'Invalid JSON' }); }
+    if (!this.rateLimiter.allow(requestsIn(msg))) {
+      console.error(chalk.red(`[vedis] Session ${session.eventTag}: rate limited`));
+      return sendJson(res, 429, { error: 'Rate limit exceeded' });
+    }
+    await this.guard.fromClient(session, msg, body.length);
     this.endPost(res);
   }
 

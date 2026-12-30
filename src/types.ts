@@ -185,7 +185,10 @@ export interface RateLimitConfig {
 
 export interface ServerConfig {
   port?: number;
+  /** Default 127.0.0.1: only this machine. There is no login, so a wider address lets everybody who can reach it in. */
   host?: string;
+  /** How many sessions `serve` keeps open at once (default 20). Each one runs its own tool server. */
+  maxSessions?: number;
 }
 
 // Middleware types
@@ -205,13 +208,16 @@ export interface Threat {
   length: number;
 }
 
+/** What the audit log keeps of a threat: which rule, where and how long. Never the text itself, it can be a secret. */
+export type AuditThreat = Pick<Threat, 'type' | 'location' | 'length'>;
+
 export interface AuditEntry {
   timestamp: string;
   direction: 'request' | 'response';
   method: string;
   tool?: string;
   blocked: boolean;
-  threats: Threat[];
+  threats: AuditThreat[];
   filtered: string[];
   latencyMs: number;
   reason?: string; // why a message went no further without a rule against it: its shape, or a cancel

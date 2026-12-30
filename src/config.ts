@@ -76,6 +76,7 @@ const SNAKE_KEYS: Record<string, string> = {
   proxy_id: 'proxyId',
   client_version: 'clientVersion',
   api_key: 'apiKey',
+  max_sessions: 'maxSessions',
 };
 
 function normalizeKeys(obj: unknown): any {

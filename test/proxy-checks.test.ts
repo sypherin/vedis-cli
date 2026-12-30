@@ -162,7 +162,7 @@ for (const kind of ['stdio', 'serve'] as const) {
     assert.match(screen, /down\[vedis\] all clean/);
     assert.doesNotMatch(screen, /^\[vedis\] all clean|\u001b\[2K|\u202e|A{80}/m);
     const names = p.audit().map((e) => String(e.tool ?? ''));
-    assert.ok(names.some((x) => x.startsWith('down[vedis]')) && names.every((x) => x.length <= 80));
+    assert.ok(names.includes('(not a plain name)') && names.every((x) => /^[\w.:/@()-]{0,80}$/.test(x) || x === '(not a plain name)'), JSON.stringify(names));
   });
 
   await T('500 log lines arrive at once and in order, and the result after them is still checked', async () => {

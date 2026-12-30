@@ -4,7 +4,7 @@ import type { ChildProcess } from 'node:child_process';
 import { finished } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import chalk from 'chalk';
-import type { AuditEntry, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, Threat, VedisConfig } from '../types.js';
+import type { AuditEntry, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, Threat, VedisConfig, AuditThreat, ScanResult } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
 import { PolicyEngine } from '../middleware/policy.js';
 import { OutputFilter } from '../middleware/filter.js';
@@ -33,11 +33,28 @@ export interface Link {
   given: Promise<void>; // done when every answer the tool server gave has gone on or was refused
   ended: boolean; // the tool server is gone, and only its last answers are still on their way
   asks: (JsonRpcRequest | null)[]; // the tool server's own requests: the first is being checked, the rest wait; null = withdrawn
+  /** Done when the last of `asks` has had its check. */
+  asking: Promise<void>;
+  /** What Vedis holds of this session while it is checked. */
+  held: { count: number; bytes: number };
   toClient(msg: JsonRpcMessage): void;
   toServer(msg: JsonRpcMessage): void;
 }
 
-const isId = (v: unknown): v is Id => typeof v === 'string' || typeof v === 'number';
+/** A link with nothing on it yet. */
+export const newLink = (sessionId: string): Omit<Link, 'toClient' | 'toServer'> => ({
+  id: sessionId, eventTag: sessionId.replace(/^sess_/, '').slice(0, 8), eventSeq: 0, pending: new Map(),
+  turn: Promise.resolve(), given: Promise.resolve(), ended: false, asks: [], asking: Promise.resolve(), held: { count: 0, bytes: 0 },
+});
+
+/** The limits of what waits: messages and open requests of one session, bytes of one session, bytes of all sessions. */
+export const MAX_HELD = 1000;
+export const MAX_HELD_BYTES = 32 * 1024 * 1024;
+const MAX_HELD_BYTES_ALL = 2 * MAX_HELD_BYTES;
+/** A longer id would be kept, and sent back, for every open request. */
+const MAX_ID = 256;
+
+const isId = (v: unknown): v is Id => (typeof v === 'string' && v.length <= MAX_ID) || typeof v === 'number';
 const isAnswer = (m: JsonRpcRequest | JsonRpcResponse): m is JsonRpcResponse => !('method' in m);
 export const errorFor = (id: Id, code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id, error: { code, message } });
 
@@ -67,6 +84,15 @@ const NAMES = new Set(['progressToken', 'requestId', 'taskId', 'uri']);
 
 /** How many requests of the tool server's own may wait for the AI check, next to the one being checked. */
 const MAX_WAITING = 20;
+/** How many messages of a refused batch still get their own error. */
+const MAX_BATCH = 100;
+
+/** A name for the audit log. The other side chooses it, so it can hold a sentence or a key: then only that is said. */
+const names = new OutputFilter({ enabled: true });
+const plainName = (name: string): string =>
+  (/^[\w.:/@-]*$/.test(name) && names.filterText(name).filtered.length === 0 ? name : '(not a plain name)');
+/** What the audit log keeps of the rules that matched. */
+const forAudit = (threats: Threat[]): AuditThreat[] => threats.map(({ type, location, length }) => ({ type, location, length }));
 
 const CUT = '[REDACTED]';
 /** The AI service reads JSON, so it may quote a span the way JSON writes it. */
@@ -122,12 +148,15 @@ export class Guard {
   private policy: PolicyEngine;
   private filter: OutputFilter;
   private brain: BrainClient;
+  private audit: (entry: AuditEntry) => void;
+  private heldBytes = 0; // of all sessions together
 
   constructor(
     private config: VedisConfig,
-    private audit: (entry: AuditEntry) => void,
+    writeAudit: (entry: AuditEntry) => void,
     private forwarder: Forwarder | null,
   ) {
+    this.audit = (entry) => writeAudit({ ...entry, method: plainName(entry.method), ...(entry.tool !== undefined && { tool: plainName(entry.tool) }) });
     this.scanner = new Scanner(config.scanner);
     this.policy = new PolicyEngine(config.policy);
     this.filter = new OutputFilter(config.filter);
@@ -137,30 +166,61 @@ export class Guard {
     }
   }
 
-  /** Client → tool server. */
-  async fromClient(link: Link, msg: unknown): Promise<void> {
+  /** Takes a message in, unless too much is waiting already. One message alone always has room, whatever its size. */
+  private hold(link: Link, bytes: number): boolean {
+    const { held } = link;
+    if (held.count >= MAX_HELD || (held.count > 0 && held.bytes + bytes > MAX_HELD_BYTES)
+      || (this.heldBytes > 0 && this.heldBytes + bytes > MAX_HELD_BYTES_ALL)) return false;
+    held.count++;
+    held.bytes += bytes;
+    this.heldBytes += bytes;
+    return true;
+  }
+
+  private release(link: Link, bytes: number): void {
+    link.held.count--;
+    link.held.bytes -= bytes;
+    this.heldBytes -= bytes;
+  }
+
+  /** Client → tool server. `bytes` = how long the message was. */
+  async fromClient(link: Link, msg: unknown, bytes: number): Promise<void> {
     // Messages are checked side by side, but go on in the order they came.
     const before = link.turn;
     let done = () => {};
     link.turn = new Promise((resolve) => { done = resolve; });
     let m: JsonRpcRequest | JsonRpcResponse | null = null;
     let open: Pending | undefined;
+    let held = false;
     try {
       if (Array.isArray(msg)) { // MCP has no batches since 2025-06-18, and one would carry calls past the checks
         this.drop('request', 'a batch, send the messages one by one');
-        for (const item of msg) {
+        for (const item of msg.slice(0, MAX_BATCH)) {
           if (isObject(item) && isId(item['id']) && 'method' in item) link.toClient(errorFor(item['id'], -32600, 'Vedis: batches are not supported, send the messages one by one'));
         }
         return;
       }
       m = read(msg);
-      if (!m) return this.drop('request', 'not a JSON-RPC message');
+      if (!m) {
+        const id = isObject(msg) && 'method' in msg ? msg['id'] : undefined;
+        if (typeof id === 'string' && !isId(id)) link.toClient(errorFor(id, -32600, `Vedis: an id can be ${MAX_ID} characters at most`));
+        return this.drop('request', 'not a JSON-RPC message');
+      }
       if (!isAnswer(m)) {
         if (m.id !== undefined && link.pending.has(m.id)) {
           this.drop('request', 'its id is still in use', m);
           return link.toClient(errorFor(m.id, -32600, 'Vedis: this id is still in use'));
         }
         if (this.withdraw(link, m)) return;
+      }
+      held = this.hold(link, bytes);
+      const asks = !isAnswer(m) && m.id !== undefined;
+      if (!held || (asks && link.pending.size >= MAX_HELD)) {
+        this.drop('request', 'too much is waiting already', m);
+        if (asks) link.toClient(errorFor(m.id!, -32000, 'Vedis: too much is waiting already, try again later'));
+        return;
+      }
+      if (!isAnswer(m)) {
         if (m.method === 'tools/call') {
           if (!await this.checkCall(link, m, before)) return;
         } else if (m.id !== undefined) {
@@ -181,6 +241,7 @@ export class Guard {
         link.toClient(errorFor(m.id, -32603, 'Vedis could not check this message'));
       }
     } finally {
+      if (held) this.release(link, bytes);
       void before.then(done);
     }
   }
@@ -201,8 +262,9 @@ export class Guard {
     return true;
   }
 
-  /** Tool server → client. */
-  async fromServer(link: Link, msg: unknown): Promise<void> {
+  /** Tool server → client. `bytes` = how long the message was. */
+  async fromServer(link: Link, msg: unknown, bytes: number): Promise<void> {
+    let held = false;
     try {
       const m = read(msg);
       if (!m) return this.drop('response', Array.isArray(msg) ? 'a batch' : 'not a JSON-RPC message');
@@ -210,15 +272,30 @@ export class Guard {
         const p = link.pending.get(m.id);
         if (!p?.sent) return this.drop('response', 'an answer to no open request');
         link.pending.delete(m.id); // one request, one answer
-        link.given = this.passAnswer(link, m, p, link.given);
+        held = this.hold(link, bytes);
+        if (!held) {
+          this.drop('response', 'too much is waiting already', p);
+          return link.toClient(errorFor(m.id, -32000, 'Vedis: too much is waiting already, this answer had no room'));
+        }
+        const before = link.given;
+        const sent = this.passAnswer(link, m, p, before);
+        link.given = before.then(() => sent);
+        await sent;
       } else if (m.id === undefined) this.passNotice(link, m);
-      else await this.checkInTurn(link, m);
+      else {
+        held = this.hold(link, bytes);
+        if (held) return await this.checkInTurn(link, m);
+        this.drop('response', 'too much is waiting already', m);
+        link.toServer(errorFor(m.id, -32000, 'Vedis: too much is waiting already, try again later'));
+      }
     } catch {
       this.drop('response', 'it could not be checked');
+    } finally {
+      if (held) this.release(link, bytes);
     }
   }
 
-  /** Done when this answer and all those before it have gone on. */
+  /** Checks one answer and passes it on. */
   private async passAnswer(link: Link, m: JsonRpcResponse, pending: Pending, before: Promise<void>): Promise<void> {
     try {
       if (pending.method === 'tools/call') await this.checkAnswer(link, m, pending);
@@ -228,7 +305,6 @@ export class Guard {
       this.drop('response', 'it could not be checked', pending);
       link.toClient(errorFor(m.id, -32603, 'Vedis could not check this answer'));
     }
-    await before;
   }
 
   /**
@@ -297,7 +373,7 @@ export class Guard {
     const threatNames = scan.threats.map((t) => t.type).join(', ');
     if (scan.blocked) {
       console.error(chalk.red(`[vedis] BLOCKED by scanner: ${tool} — threats: ${threatNames} (score: ${scan.score})`));
-      record({ blocked: true, threats: scan.threats });
+      record({ blocked: true, threats: forAudit(scan.threats) });
       return refuse('scanner', `scanner: ${threatNames}`, -32002, `Vedis scanner: potential injection detected (${threatNames})`, scan.score);
     }
     const flagged = scan.threats.length > 0;
@@ -312,7 +388,7 @@ export class Guard {
       return refuse('brain', `brain: ${ai.block}`, -32003, `Vedis brain: ${ai.block}`, scan.score);
     }
     req.params = ai.payload as Record<string, unknown>;
-    record({ threats: scan.threats, ...(ai.aiCheck && { aiCheck: ai.aiCheck }) });
+    record({ threats: forAudit(scan.threats), ...(ai.aiCheck && { aiCheck: ai.aiCheck }) });
 
     // Allowed (possibly flagged) — the ingest record is completed on the response path, which owns the
     // verdict plus the response digest. A request that gets no response never emits a record.
@@ -383,10 +459,11 @@ export class Guard {
       return link.toServer(errorFor(m.id!, -32000, 'Vedis: too many requests are waiting for a check'));
     }
     link.asks.push(m);
-    if (link.asks.length > 1) return; // the loop below is running, and gets to it
-    for (; link.asks.length > 0; link.asks.shift()) {
-      if (link.asks[0]) await this.checkRequest(link, link.asks[0]);
-    }
+    link.asking = link.asking.then(async () => {
+      if (link.asks[0] === m) await this.checkRequest(link, m); // else it was withdrawn, or the session is over
+      link.asks.shift();
+    });
+    await link.asking;
   }
 
   private async checkRequest(link: Link, m: JsonRpcRequest): Promise<void> {
@@ -414,8 +491,12 @@ export class Guard {
   /** The local filter, then the AI check. What the AI did not judge gets the word rules, and those only warn. */
   private async checkContent(label: string, received: unknown, everyText: boolean) {
     const { payload, filtered } = this.cutPrivate(label, received, everyText);
-    const ai = await this.askAi('response', label, payload, filtered.length > 0);
-    const { threats, score } = ai.judged || ai.block ? { threats: [], score: 0 } : this.scanner.scan(allTexts(ai.payload).join('\n'));
+    let found: ScanResult | undefined;
+    const look = () => (found ??= this.scanner.scan(allTexts(payload).join('\n')));
+    // In mode 'flagged' an attack word sends it to the AI, just as something that was cut does.
+    const touched = filtered.length > 0 || (this.brain.mode === 'flagged' && look().threats.length > 0);
+    const ai = await this.askAi('response', label, payload, touched);
+    const { threats, score } = ai.judged || ai.block ? { threats: [], score: 0 } : look();
     if (threats.length > 0) {
       const names = threats.map((t) => t.type).join(', ');
       console.error(chalk.yellow(`[vedis] WARNING: ${label} sent words that look like an attack: ${names} (score: ${score}). No AI check judged them, and they were passed on.`));
@@ -463,7 +544,7 @@ export class Guard {
   private auditContent(method: string, tool: string | undefined, c: { block?: string; filtered: string[]; threats?: Threat[]; aiCheck?: string }, latencyMs: number): void {
     this.audit({
       timestamp: new Date().toISOString(), direction: 'response', method, tool, blocked: Boolean(c.block),
-      threats: c.threats ?? [], filtered: c.filtered, latencyMs, ...(c.aiCheck && { aiCheck: c.aiCheck }),
+      threats: forAudit(c.threats ?? []), filtered: c.filtered, latencyMs, ...(c.aiCheck && { aiCheck: c.aiCheck }),
     });
   }
 

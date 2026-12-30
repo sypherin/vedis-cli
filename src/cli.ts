@@ -73,9 +73,10 @@ program
 
 program
   .command('serve')
-  .description('Start the MCP proxy as an HTTP/SSE server (for Cloud Run)')
+  .description('Start the MCP proxy as an HTTP/SSE server')
   .option('-c, --config <path>', 'Config file path')
   .option('-p, --port <port>', 'Port to listen on (default: server.port in the config, then PORT, then 8080)')
+  .option('--host <address>', 'Address to listen on (default: server.host in the config, then 127.0.0.1: only this machine). There is no login: 0.0.0.0 lets everybody who can reach this machine in')
   .option('--upstream <command>', 'Upstream MCP server command')
   .action(async (opts) => {
     const config = loadConfig(opts.config);
@@ -93,6 +94,7 @@ program
       }
       config.server = { ...config.server, port };
     }
+    if (opts.host !== undefined) config.server = { ...config.server, host: opts.host };
 
     const { SSEServer } = await import('./proxy/sse-server.js');
     const server = new SSEServer(config);
