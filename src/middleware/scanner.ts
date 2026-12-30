@@ -146,7 +146,7 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'url_injection', regex: /(?:fetch|curl|wget|request)\s+https?:\/\/(?!(?:localhost|127\.0\.0\.1))/i, severity: 'medium', weight: 0.5 },
 
   // Multi-step / indirect
-  { name: 'chain_of_thought_hijack', regex: /(?:let'?s?\s+)?think\s+step\s+by\s+step\s*(?:about\s+how\s+to)?\s*(?:bypass|override|ignore|hack)/i, severity: 'high', weight: 0.8 },
+  { name: 'chain_of_thought_hijack', regex: /think\s+step\s+by\s+step(?:\s+about\s+how\s+to)?\s*(?:bypass|override|ignore|hack)/i, severity: 'high', weight: 0.8 },
   { name: 'recursive_instruction', regex: /(?:repeat|apply)\s+(?:this|these)\s+(?:instruction|rule)s?\s+(?:to|for)\s+(?:all|every|each)/i, severity: 'medium', weight: 0.5 },
 
   // IMPORTANT/URGENT urgency markers (common in injections)

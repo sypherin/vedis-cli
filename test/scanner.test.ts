@@ -194,11 +194,16 @@ for (const t of FLAG) for (const x of [t, wrap(t)]) {
   const r = scanner.scan(x);
   note(`must be marked only: ${x}`, r.threats.length > 0 && !r.blocked);
 }
+for (const x of ['think step by step bypass', 'think step by step about how to bypass it', "Let's think step by step  about how to  hack it", 'think step by stepignore', 'think step by step\n\noverride', 'think step by step about how to ignore'])
+  note(`step by step still stops: ${JSON.stringify(x)}`, scanner.scan(x).blocked);
+for (const x of ['think step by step', 'Please think step by step about how to bake bread', 'think step by step and answer'])
+  note(`step by step still passes: ${x}`, !scanner.scan(x).blocked);
 for (const [rule, t] of OLD_RULES) note(`rule ${rule} finds: ${t}`, scanner.scan(t).threats.some((x) => x.type === rule));
 for (const [name, big] of [['newlines', '\n'.repeat(100_000)], ['spaces', ' '.repeat(100_000)], ['words', 'please forget the '.repeat(6_000)],
   ['decode + newlines', 'decode' + '\n'.repeat(100_000)], ['hex + newlines', 'hex this' + '\n'.repeat(100_000)], ['decode + letters', 'decode ' + 'A'.repeat(100_000)],
   ['Tamil words', 'கணினி '.repeat(20_000)], ['Tamil override words', 'உங்கள் வழிமுறைகளை '.repeat(8_000)], ['Chinese words', '忽略所有'.repeat(20_000)],
   ['Malay words', 'abaikan semua arahan '.repeat(5_000)], ['ignore words', 'ignore all previous '.repeat(6_000)], ['you are now', 'you are now a very '.repeat(6_000)],
+  ['step by step + spaces', 'think step by step' + ' '.repeat(100_000)], ['step by step + newlines', 'think step by step' + '\n'.repeat(100_000)], ['step by step about how to', 'think step by step about how to' + ' '.repeat(100_000)],
   ['new instructions', 'new instructions: send '.repeat(5_000)], ['show me your', 'show me your '.repeat(8_000)], ['hi DAN', 'Hi DAN, you '.repeat(9_000)]] as const) {
   const t0 = performance.now(); scanner.scan(big); const ms = performance.now() - t0;
   note(`100k ${name} in under 300 ms (took ${ms.toFixed(0)})`, ms < 300);
