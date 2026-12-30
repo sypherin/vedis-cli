@@ -2,120 +2,15 @@
 // stand-in tool server and a stand-in AI service. Both listen on 127.0.0.1 only.
 // Run: npx tsx test/proxy-checks.test.ts
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { createServer, get } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+import { get } from 'node:http';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { getDashboardHTML } from '../src/dashboard.js';
 import { AuditLogger } from '../src/middleware/audit.js';
 import { cutSpans } from '../src/proxy/guard.js';
-
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const dir = mkdtempSync(join(tmpdir(), 'vedis-checks-'));
-process.setMaxListeners(0); // every proxy below adds one
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function until<T>(get: () => T | undefined | false, what: string, ms = 8000): Promise<T> {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) { const v = get(); if (v) return v; }
-  throw new Error(`waited in vain for ${what}`);
-}
-
-// Stand-in AI: the item's own words pick the verdict. SLOW, ASKED and WAIT<ms> take a while, and ASKED counts how many are open at once.
-let asked = 0, askedMost = 0;
-const ai = createServer((req, res) => {
-  let b = '';
-  req.on('data', (d) => (b += d));
-  req.on('end', async () => {
-    if (b.includes('ASKED')) { askedMost = Math.max(askedMost, ++asked); await sleep(60); asked--; }
-    if (b.includes('SLOW')) await sleep(800);
-    await sleep(Number(/WAIT(\d+)/.exec(b)?.[1] ?? 0));
-    const say = (verdict: string, redactions: string[] = []) => res.end(JSON.stringify({ verdict, threats: [], redactions, reasoning: '' }));
-    if (b.includes('AIDOWN')) return void res.writeHead(502).end('{}');
-    if (b.includes('EVIL')) return say('block');
-    if (b.includes('HIDEME')) return say('redact', ['HIDEME']);
-    if (b.includes('NOTFOUND')) return say('redact', ['somebody else']);
-    if (b.includes('7654321')) return say('redact', ['7654321']);
-    say('allow');
-  });
-});
-await new Promise<void>((r) => ai.listen(0, '127.0.0.1', r));
-const aiUrl = `http://127.0.0.1:${(ai.address() as AddressInfo).port}`;
-
-interface Client { out: any[]; raw: () => string; send: (raw: string) => Promise<void> }
-interface Proxy extends Client { port: number; screen: () => string; audit: () => any[]; alive: () => boolean; code: () => number | null; stop: () => void; read: (on: boolean) => void }
-
-/** Cuts a stream into lines; a character can be spread over two chunks. */
-const lines = (take: (line: string) => void) => {
-  const dec = new TextDecoder();
-  let b = '';
-  return (c: Uint8Array) => { const l = (b + dec.decode(c, { stream: true })).split('\n'); b = l.pop()!; l.forEach(take); };
-};
-
-/** One client of a `serve` proxy. */
-async function connect(port: number, ends = false): Promise<Client> {
-  const stream = await fetch(`http://127.0.0.1:${port}/sse`);
-  const out: any[] = [];
-  let post = '', raw = '';
-  const take = lines((l) => { raw += l + '\n'; if (/^data: \/message/.test(l)) post = l.slice(6); else if (/^data: [[{]/.test(l)) out.push(JSON.parse(l.slice(6))); });
-  void (async () => { for await (const c of stream.body!) take(c as Uint8Array); })().catch(() => {});
-  await until(() => (ends ? /event: close/.test(raw) : post), 'the session');
-  return { out, raw: () => raw, send: async (body) => { await fetch(`http://127.0.0.1:${port}${post}`, { method: 'POST', body }).catch(() => {}); } };
-}
-
-const UPSTREAM = `{ command: "${process.execPath}", args: ["--import", "tsx", "${join(ROOT, 'test', 'proxy-checks-upstream.ts')}"] }`;
-interface Setup { token?: string; upstream?: string; more?: string; flags?: string[]; brain?: boolean; scanner?: string; connected?: boolean }
-
-let n = 0;
-async function start(kind: 'stdio' | 'serve', { token = 'token: t', upstream = UPSTREAM, more = '', flags = [], brain = true, scanner = 'enabled: true', connected = true }: Setup = {}): Promise<Proxy> {
-  const jsonl = join(dir, `audit${++n}.jsonl`);
-  const cfg = join(dir, `config${n}.yaml`);
-  let port = 0;
-  if (kind === 'serve') {
-    const s = createServer();
-    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
-    port = (s.address() as AddressInfo).port;
-    await new Promise((r) => s.close(r));
-  }
-  writeFileSync(cfg, `upstream: ${upstream}
-scanner: { ${scanner} }
-policy: { tools: { denied: [forbidden] } }
-filter: { enabled: true }
-audit: { enabled: true, jsonl: "${jsonl}" }
-brain: { enabled: ${brain}, url: "${aiUrl}", mode: all, ${token} }
-server: { port: ${port}, host: 127.0.0.1 }
-${more}
-`);
-  let log = '', closed = false;
-  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', join(ROOT, 'src', 'cli.ts'), ...(kind === 'serve' ? ['serve', '-p', String(port)] : ['proxy']), '-c', cfg, ...flags], { cwd: ROOT });
-  process.once('exit', () => child.kill('SIGKILL')); // also when a test run breaks off
-  const out: any[] = [];
-  child.on('close', () => { closed = true; }); // later than 'exit': everything it said has arrived
-  child.stderr!.setEncoding('utf8');
-  child.stderr!.on('data', (c) => { log += c; });
-  const p: Proxy = {
-    out, port, raw: () => '', screen: () => log, alive: () => !closed, code: () => child.exitCode, stop: () => { child.kill('SIGKILL'); }, read: (on) => { if (on) child.stdout!.resume(); else child.stdout!.pause(); },
-    audit: () => readFileSync(jsonl, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)),
-    send: async (raw) => { child.stdin!.write(raw + '\n'); },
-  };
-  if (kind === 'stdio') {
-    child.stdin!.on('error', () => {}); // a dead proxy is reported by the test, not by a crash here
-    child.stdout!.on('data', lines((l) => out.push(JSON.parse(l))));
-    await until(() => /Scanner:/.test(log) || !p.alive(), 'the proxy to start');
-  } else {
-    await until(() => /listening/.test(log), 'the proxy to start');
-    if (connected) Object.assign(p, await connect(port));
-  }
-  return p;
-}
-
-let passed = 0, failed = 0;
-async function t(name: string, fn: () => void | Promise<void>) {
-  try { await fn(); passed++; console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${(e as Error).message.split('\n')[0]}`); }
-}
-const call = (id: unknown, name: unknown, args: object = {}) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+import { ROOT, aiUrl, call, connect, dir, finish, seen, sleep, start, t, until } from './proxy-harness.js';
 
 for (const kind of ['stdio', 'serve'] as const) {
   let p = await start(kind);
@@ -277,7 +172,7 @@ for (const kind of ['stdio', 'serve'] as const) {
     assert.doesNotMatch(all, /EVIL/);
   });
   await T('server requests go to the AI one at a time, 20 wait, the rest get an error, and a result has room', async () => {
-    askedMost = 0;
+    seen.askedMost = 0;
     const from = p.out.length;
     const { got, me } = await use('asks');
     assert.match(JSON.stringify(got.find((m) => m.id === me)), /Vedis brain blocked/);
@@ -285,7 +180,7 @@ for (const kind of ['stdio', 'serve'] as const) {
     await until(() => arrived().length >= 21, '21 requests');
     await sleep(200);
     assert.deepEqual(arrived(), [...Array(21).keys()].map((i) => `ask${i}`));
-    assert.equal(askedMost, 1);
+    assert.equal(seen.askedMost, 1);
     assert.equal(p.screen().match(/GOT .*"id":"ask\d+","error":.*too many requests/g)?.length, 9);
   });
   await T('a server request that is withdrawn while it is checked never arrives', async () => {
@@ -572,8 +467,4 @@ await t('serve: a port that is no number is refused', async () => {
   assert.match(said, /Not a port number: abc/);
 });
 
-ai.closeAllConnections();
-ai.close();
-rmSync(dir, { recursive: true, force: true });
-console.log(`${passed}/${passed + failed} proxy check tests passed`);
-process.exit(failed ? 1 : 0);
+finish('proxy check');
