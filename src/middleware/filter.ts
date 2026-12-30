@@ -1,10 +1,8 @@
 import { isObject, mapText } from '../proxy/message.js';
 import type { FilterConfig } from '../types.js';
 
-/** What to cut: a regex, or a function where the plain regex would take minutes on 1 MB of "aaaa" or "eyJeyJ". */
-type FilterPattern = { name: string } & (
-  { regex: RegExp; replacement: string; cut?: undefined } | { cut: (text: string) => string }
-);
+type FilterPattern = { name: string; cut: (text: string) => string };
+const all = (regex: RegExp, replacement: string) => (text: string) => text.replace(regex, replacement);
 
 /**
  * For a long run that only counts with a tail behind it. The regex reads each run once, with the tail (its first
@@ -29,32 +27,72 @@ function cutPrivateKeys(text: string): string {
   }
 }
 
+/**
+ * Phone numbers with a country code: 8 to 15 digits in groups. Not the +0800 of a time, and not a row of
+ * figures such as "+1.23 4.56 7.89": after the first two groups, a group of one digit ends the number.
+ */
+const cutPhones = (text: string) => text.replace(
+  /(?<!\d)(?!(?<=\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?[ ]?)\+1[0-4](?:00|15|30|45)(?!\d))\+[1-9]\d{0,14}(?!\d)\)?(?:(?:[^\S\r\n]|[.-]){0,3}\(?\d{1,15}(?!\d)\)?){0,8}/g,
+  (whole) => {
+    if (/^\+\d+\.\d+[ -]+\d+\.\d/.test(whole)) return whole; // figures
+    let digits = 0, end = 0, groups = 0;
+    for (const group of whole.matchAll(/\d+\)?/g)) {
+      const length = group[0].replace(')', '').length;
+      if (digits + length > 15 || (groups++ > 1 && length < 2)) break;
+      digits += length;
+      end = group.index + group[0].length;
+    }
+    return digits < 8 ? whole : '[PHONE_REDACTED]' + whole.slice(end);
+  },
+);
+
+// Nine digits without dashes are as often an amount: not when the word beside them says so.
+const AMOUNT_BEFORE = String.raw`(?:(?<![A-Za-z])(?:bytes|size|length|total|count|offset|duration|took|rows|lines|tokens)|Bytes|Size|Length|Total|Count|Offset|Duration|Rows|Lines|Tokens)["']?\s?[:=]?\s?|\d\.|^[-dlbcps][rwxsStT-]{9}[^\n]{0,80}`;
+const AMOUNT_AFTER = String.raw`\.\d|B\b|\s?(?:[KMGTk]i?B|bytes?|bits?|[mnuµ]s|seconds?|rows?|lines?|records?|items?|entries|files?|blocks?|pages?|tokens?|characters?)\b`;
+const SSN_LIKE = new RegExp(String.raw`\b(?:(?!\d{9})\d{3}-?\d{2}-?\d{4}|\d{3}\.\d{2}\.\d{4}|(?=\d{9}\b)(?<!${AMOUNT_BEFORE})\d{9}(?!${AMOUNT_AFTER}))\b`, 'gm');
+
+// What program text has where a secret would be: a call, a field, a variable, a type, a place to fill in.
+const CODE = new RegExp(String.raw`^(?:${[
+  String.raw`[a-z_$][A-Za-z_$]*(?:\.[A-Za-z_$]+)*\((?:[A-Za-z_$][A-Za-z_$.,]*)?\)?`,
+  String.raw`(?:process|import|os|this|self|config|cfg|settings|options|opts|props|req|request|res|response|ctx|context|env|params|args|data|session|state)(?:\.[A-Za-z_$]+\d{0,2})+`,
+  String.raw`\$\{[A-Za-z_]\w*\}|\$[A-Z][A-Z_]*|<[a-z][\w-]*>`,
+  String.raw`undefined|required|optional|Optional|boolean|Promise<\w+>|(?:string|str|bytes|null|undefined|None)(?:\|(?:string|str|bytes|null|undefined|None))+`,
+].join('|')})[;,)]*$`);
+const cutSecrets = (text: string) => text.replace(
+  /(?:password|passwd|secret|token|api_?key|apikey|auth)\s*[=:]\s*(["']?)(?!\[)([^\s"'\[]{8,})/gi,
+  (whole, quote: string, value: string) => (!quote && CODE.test(value) ? whole : '[SECRET_REDACTED]'),
+);
+
 // PII detection patterns
 const PII_PATTERNS: FilterPattern[] = [
   { name: 'email', cut: withTail(/[a-zA-Z0-9._%+-]+(@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})?/g, '[EMAIL_REDACTED]') },
-  { name: 'phone_intl', regex: /\+\d{1,3}[\s.-]?\(?\d{1,4}\)?[\s.-]?\d{1,4}[\s.-]?\d{1,9}/g, replacement: '[PHONE_REDACTED]' },
-  { name: 'phone_us', regex: /\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/g, replacement: '[PHONE_REDACTED]' },
-  { name: 'ssn', regex: /\b\d{3}[-.]?\d{2}[-.]?\d{4}\b/g, replacement: '[SSN_REDACTED]' },
-  { name: 'credit_card', regex: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|6(?:011|5[0-9]{2})[0-9]{12})\b/g, replacement: '[CARD_REDACTED]' },
-  { name: 'ip_private', regex: /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/g, replacement: '[INTERNAL_IP_REDACTED]' },
+  { name: 'phone_intl', cut: cutPhones },
+  { name: 'phone_us', cut: all(/(?<!\d|\d\.)\(?\d{3}\)?(?:[^\S\r\n]|[.-])\d{3}(?:[^\S\r\n]|[.-])\d{4}(?!\d)/g, '[PHONE_REDACTED]') },
+  { name: 'ssn', cut: all(SSN_LIKE, '[SSN_REDACTED]') },
+  { name: 'credit_card', cut: all(/\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|6(?:011|5[0-9]{2})[0-9]{12})\b/g, '[CARD_REDACTED]') },
+  { name: 'ip_private', cut: all(/\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/g, '[INTERNAL_IP_REDACTED]') },
 ];
 
 // Secrets/credential detection patterns
 const SECRET_PATTERNS: FilterPattern[] = [
-  { name: 'aws_key', regex: /(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}/g, replacement: '[AWS_KEY_REDACTED]' },
-  { name: 'aws_secret', regex: /(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*[A-Za-z0-9/+=]{40}/g, replacement: '[AWS_SECRET_REDACTED]' },
-  { name: 'github_token', regex: /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}/g, replacement: '[GITHUB_TOKEN_REDACTED]' },
-  { name: 'google_api', regex: /AIza[0-9A-Za-z_-]{35}/g, replacement: '[GOOGLE_KEY_REDACTED]' },
-  { name: 'slack_token', regex: /xox[bpors]-[0-9a-zA-Z-]{10,}/g, replacement: '[SLACK_TOKEN_REDACTED]' },
-  { name: 'stripe_key', regex: /(?:sk|pk)_(?:test|live)_[0-9a-zA-Z]{24,}/g, replacement: '[STRIPE_KEY_REDACTED]' },
+  { name: 'aws_key', cut: all(/(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}/g, '[AWS_KEY_REDACTED]') },
+  { name: 'aws_secret', cut: all(/(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*[A-Za-z0-9/+=]{40}/g, '[AWS_SECRET_REDACTED]') },
+  { name: 'github_token', cut: all(/(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}/g, '[GITHUB_TOKEN_REDACTED]') },
+  { name: 'google_api', cut: all(/AIza[0-9A-Za-z_-]{35}/g, '[GOOGLE_KEY_REDACTED]') },
+  { name: 'slack_token', cut: all(/xox[bpors]-[0-9a-zA-Z-]{10,}/g, '[SLACK_TOKEN_REDACTED]') },
+  { name: 'stripe_key', cut: all(/(?:sk|pk)_(?:test|live)_[0-9a-zA-Z]{24,}/g, '[STRIPE_KEY_REDACTED]') },
   { name: 'jwt', cut: withTail(/eyJ(?:[A-Za-z0-9_-]{10,}(\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})?)?/g, '[JWT_REDACTED]') },
   { name: 'private_key', cut: cutPrivateKeys },
-  { name: 'generic_secret', regex: /(?:password|passwd|secret|token|api_?key|apikey|auth)\s*[=:]\s*["']?(?!\[)[^\s"'\[]{8,}/gi, replacement: '[SECRET_REDACTED]' },
-  { name: 'connection_string', regex: /(?:mongodb|postgres|mysql|redis|amqp):\/\/[^\s"']+/g, replacement: '[CONNECTION_STRING_REDACTED]' },
+  { name: 'generic_secret', cut: cutSecrets },
+  { name: 'connection_string', cut: all(/(?:mongodb|postgres|mysql|redis|amqp):\/\/[^\s"']+/g, '[CONNECTION_STRING_REDACTED]') },
 ];
 
 /** In a content block: addresses and type names. A cut inside them would break the block. */
 const NOT_TEXT = new Set(['type', 'mimeType', 'uri']);
+
+// The bytes of a file written as text: a data: address, or lines of base64. Digits in there are no phone number.
+// A key is still looked for.
+const FILE_BYTES = /(data:[\w.+/-]{0,100}(?:;[\w.=+-]{1,100}){0,5};base64,[A-Za-z0-9+/]{16,}={0,2}|(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{60,}(?:\r?\n|(?:\\r)?\\n)){3,}[A-Za-z0-9+/]*={0,2})/;
 
 // Which patterns a text is not held against, for what only looks like private data.
 const NONE = new Set<FilterPattern>();
@@ -85,8 +123,7 @@ export class OutputFilter {
         try {
           this.patterns.push({
             name: p.name,
-            regex: new RegExp(p.pattern, 'g'),
-            replacement: p.replacement,
+            cut: all(new RegExp(p.pattern, 'g'), p.replacement),
           });
         } catch { /* skip invalid regex */ }
       }
@@ -99,19 +136,11 @@ export class OutputFilter {
     let result = text;
     for (const pattern of this.patterns) {
       if (skip.has(pattern)) continue;
-      if (pattern.cut) {
-        const cut = pattern.cut(result);
-        if (cut !== result) filtered.push(pattern.name);
-        result = cut;
-        continue;
-      }
-      // Reset regex state
-      pattern.regex.lastIndex = 0;
-      if (pattern.regex.test(result)) {
-        filtered.push(pattern.name);
-        pattern.regex.lastIndex = 0;
-        result = result.replace(pattern.regex, pattern.replacement);
-      }
+      const cut = PII.has(pattern)
+        ? result.split(FILE_BYTES).map((part, i) => (i % 2 ? part : pattern.cut(part))).join('') // every second part is a file
+        : pattern.cut(result);
+      if (cut !== result) filtered.push(pattern.name);
+      result = cut;
     }
 
     return { text: result, filtered };

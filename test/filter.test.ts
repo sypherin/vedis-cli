@@ -61,5 +61,156 @@ t('digits only: no social security number in structured data, still one in text'
     structuredContent: { order: '123456789', list: ['123456789'], ssn: '[SSN_REDACTED]', card: '[CARD_REDACTED]' } });
 });
 
+// Ordinary answers that have to arrive as they are. Every line is one of them.
+const wrapped = (length: number, width: number, end = '\n') => randomBase64(length).match(new RegExp(`.{1,${width}}`, 'g'))!.join(end);
+function randomBase64(length: number): string {
+  const all = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  return Array.from({ length }, () => all[random(64)]).join('');
+}
+const ORDINARY = `Wed Dec 30 10:21:00 2026 +0800
+2026-12-30T10:21:00+0800
+2026-12-30 10:21:00 +1300 1234) const a = 1;
+2026-12-30T10:21:00.123456+0530 started
+(UTC+0800)
+@@ -1200,7 +1200,9 @@ function a() {
+@@ -12000,70 +12000,90 @@
++1.23 4.56 7.89
++12.50 13.75 14.20 15.10
+the sum is 100+12345678
+123456789 bytes
+123456789 rows in 12 ms
+Content-Length: 123456789
+{"size":123456789,"ok":true}
+size=123456789
+file_size: 123456789
+"fileSize": 123456789
+Total: 123456789
+123456789B
+123456789 KiB
+took 123456789 ns
+-rw-r--r--. 1 tom tom 123456789 Dec 30 10:21 film.mp4
+Singapore is at 1.352083, 103.819836
+pi is 3.141592653589793 and 0.123456789
+1767061260.123456789
+12345.6789 is the ratio
+const token = getAuthToken();
+let password = await readPassword();
+token = get_token(user)
+token = os.getenv("API_TOKEN")
+token: process.env.API_TOKEN,
+apiKey: config.auth.apiKey,
+password = self.settings.password
+token: this.session.token;
+token: Optional[str] = None
+token: Promise<string>;
+password: undefined,
+password: required
+password=\${DB_PASSWORD}
+password=$DB_PASSWORD
+token: <your-token>
+token: string | null
+password: string|undefined;
+100\n200\n3000
+550e8400-e29b-41d4-a716-446655440000
+order 1234-567-89012
+version 10.2.3.4567
+v1.234.567.8901`.split('\n').map((l) => l.replace(/\\n/g, '\n'));
+const PRIVATE: [string, string][] = `+6591234567|6591234567
++65 9123 4567|9123 4567
+call +65 9123 4567 2 times|9123 4567
++65-9123-4567|9123-4567
+(+65) 9123 4567|9123 4567
+Tel:+6591234567.|6591234567
+tel+6591234567|6591234567
++1 (555) 123-4567|123-4567
++1 555.123.4567|123.4567
++1-555-123-4567|123-4567
++1 555 - 123 - 4567|4567
++44 (0)20 7946 0958|7946 0958
++44 20 7946 0958|7946 0958
++33 1 23 45 67 89|23 45 67 89
++49 30 901820|901820
++852 2123 4567 2026-12-30|2123 4567
++86 138 0013 8000|0013 8000
++91 98765 43210|98765
++65 9123 4567, +65 8123 9999|8123 9999
++65\u00a09123\u00a04567|4567
+at 10:21 call +1 555 123 4567|123 4567
+call at 10:21 +65 9123 4567|9123 4567
+10:21:00 +6591234567|6591234567
+(555) 123-4567|123-4567
+account 123456789|123456789
+account: 123456789|123456789
+Tom Tan 123456789 MS 39201|123456789
+Tom Tan 123456789 B Street|123456789
+123456789 Main Street|123456789
+555-123-4567|123-4567
+555.123.4567|123.4567
+1-800-555-1234|555-1234
+123-45-6789|45-6789
+ssn 123456789|123456789
+123.45.6789|45.6789
+his number is 123456789.|123456789
+123-456789|456789
+ID 123456789 for the file|123456789
+4111111111111111|4111111111111111
+5500005555555559 bytes|5500005555555559
+a.person@example.com|person@
+password=hunter2hunter|hunter2
+password: Summer(2026)!|Summer
+password: "Summer(2026)"|Summer
+password=letmein.please|letmein
+password = 'getAuthToken();'|getAuth
+token: "process.env.API_TOKEN"|process
+token=abcdefgh12345678;|abcdefgh
+token: MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7vRze4b7Cq4se7kKWs|Cl2FMQ
+token=data.9f8a7b6c5d4e.3f2a1b|9f8a7b6c
+password=$ecretPass1|ecretPass
+secret: correcthorse|correcthorse
+api_key: 9f8a7b6c5d4e3f2a1b|9f8a7b6c
+apikey=K9(x)zzzzzzz|zzzz
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY|wJalr
+AKIAABCDEFGHIJKLMNOP|AKIA
+ghp_abcdefghijklmnopqrstuvwxyz0123456789|ghp_
+postgres://tom:pw@db/x|tom
+10.1.2.3|10.1.2.3`.split('\n').map((l) => l.split('|') as [string, string]);
+t(`${ORDINARY.length} ordinary answers arrive as they are`, () => {
+  const changed = ORDINARY.filter((x) => cut(x) !== x || cut(`before\n${x}\nafter`) !== `before\n${x}\nafter`);
+  if (changed.length) throw new Error(`${changed.length} of ${ORDINARY.length} changed: ${JSON.stringify(changed)}`);
+});
+t(`${PRIVATE.length} numbers and secrets are hidden`, () => {
+  const left = PRIVATE.filter(([x, secret]) => cut(x).includes(secret) || cut(`before\n${x}\nafter`).includes(secret) || !cut(x).includes('REDACTED'));
+  if (left.length) throw new Error(`${left.length} of ${PRIVATE.length} still there: ${JSON.stringify(left.map(([x]) => x))}`);
+});
+t('files written as text: 400 of them arrive as they are, a key and what stands around them is still hidden', () => {
+  const PHONE = '+6591234567';
+  const kinds: ((bytes: string) => string)[] = [
+    (b) => `data:image/png;base64,${b}==`, (b) => `![a](data:image/svg+xml;charset=utf-8;base64,${b})`,
+    (b) => `-----BEGIN CERTIFICATE-----\n${b.match(/.{1,64}/g)!.join('\n')}\n-----END CERTIFICATE-----`,
+    (b) => JSON.stringify({ file: b.match(/.{1,76}/g)!.join('\r\n') }),
+  ];
+  let changed = 0, lost = 0;
+  for (let i = 0; i < 400; i++) {
+    const bytes = randomBase64(700) + `/${PHONE}/4111111111111111/` + randomBase64(700);
+    const text = kinds[i % 4](bytes);
+    if (cut(text) !== text) changed++;
+    const both = cut(`mail a.person@example.com ${text} call ${PHONE}`);
+    if (both !== `mail [EMAIL_REDACTED] ${text} call [PHONE_REDACTED]`) lost++;
+  }
+  assert.deepEqual({ changed, lost }, { changed: 0, lost: 0 });
+  for (const kind of kinds) assert.match(cut(kind(randomBase64(64 * 4) + '/AKIAABCDEFGHIJKLMNOP/' + randomBase64(200))), /AWS_KEY_REDACTED/);
+});
+t('a list of numbers is not a file', () => {
+  const list = Array.from({ length: 200 }, (_, i) => `+65912${String(34567 + i)}`).join('\n');
+  assert.equal(cut(list).match(/PHONE_REDACTED/g)?.length, 200);
+  assert.doesNotMatch(cut(list), /\d/);
+});
+for (const x of ['+1', '+1 ', '+1.', '+(', '123456789', '123456789 ', 'data:', 'data:a;', 'data:a/b;base64,', 'A'.repeat(60) + '\n', 'A'.repeat(59) + '\n', 'A\n', 'token=a(', 'token=a.', 'token=$A', 'token=this.', '-rw-r--r--', '10:21:00 +']) {
+  t(`2 MB of ${JSON.stringify(x.slice(0, 20))} in time`, () => {
+    const from = performance.now(); cut(x.repeat(2_000_000 / x.length)); const ms = performance.now() - from;
+    if (ms > 2000) throw new Error(`${ms.toFixed(0)} ms`);
+  });
+}
+
 console.log(`${passed}/${passed + failed} filter tests passed`);
 process.exit(failed ? 1 : 0);
