@@ -68,6 +68,22 @@ for (const kind of ['stdio', 'serve'] as const) {
     assert.equal(reached(p, 'WAIT4000'), 0);
   });
 
+  await T2('1300 notifications behind a slow call: 999 wait and arrive after it, in order, the rest is said on screen', async () => {
+    const p = await run(kind);
+    const all = [p.send(call('slow', 'echo', { q: 'WAIT2500' }))];
+    await sleep(200);
+    for (let i = 0; i < 1300; i++) all.push(p.send(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/note', params: { n: `note ${i}.` } })));
+    await Promise.all(all);
+    await answer(p, 'slow');
+    await until(() => reached(p, 'notifications/note') >= 999, 'the notes');
+    await sleep(200);
+    assert.equal(reached(p, 'notifications/note'), 999);
+    assert.equal((p.screen().match(/DROPPED .*too much is waiting/g) ?? []).length, 301);
+    const order = [...p.screen().matchAll(/GOT .*(?:"note (\d+)\."|WAIT2500)/g)].map((m) => Number(m[1] ?? -1));
+    assert.equal(order[0], -1);
+    if (kind === 'stdio') assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  });
+
   await T2('40 calls of 900 KB at once: no more than 32 MB waits, every call gets one answer', async () => {
     const p = await run(kind);
     await Promise.all(Array.from({ length: 40 }, (_, i) => p.send(call(i, 'fine', { q: `WAIT900 ${'y'.repeat(900_000)}` }))));

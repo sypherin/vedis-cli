@@ -150,6 +150,8 @@ Known limits:
 - Letters from another alphabet that look like Latin ones (a Cyrillic `а`) are not seen through by the word rules.
 - What is hidden goes by its shape. A plain word after `token:` or `password:` is hidden too, and a long number that
   is grouped like a phone number may be. In code, `token = getAuthToken();` stays.
+- Checking takes about 0.1 to 0.3 seconds per MB of text. `vedis serve` does nothing else in that time, so one very
+  large answer holds up the other sessions for a moment.
 - Private data in an embedded `data:` file or in three or more lines of base64 is not looked for. Secrets are.
 
 - A whole number above 2^53 (9007199254740992) changes in its last digits on the way through. Send such an id as text.
