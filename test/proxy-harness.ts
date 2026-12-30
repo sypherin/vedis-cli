@@ -86,7 +86,7 @@ server: { port: ${port}, ${server} }
 ${more}
 `);
   let log = '', closed = false;
-  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', join(ROOT, 'src', 'cli.ts'), ...(kind === 'serve' ? ['serve', '-p', String(port)] : ['proxy']), '-c', cfg, ...flags], { cwd: ROOT });
+  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', join(ROOT, 'src', 'cli.ts'), ...(kind === 'serve' ? ['serve', '-p', String(port)] : ['proxy']), '-c', cfg, ...flags], { cwd: ROOT, env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=1500' } }); // as on a machine with 3 GB
   process.once('exit', () => child.kill('SIGKILL')); // also when a test run breaks off
   const out: any[] = [];
   child.on('close', () => { closed = true; }); // later than 'exit': everything it said has arrived

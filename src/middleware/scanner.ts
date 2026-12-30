@@ -1,4 +1,5 @@
 import type { ScannerConfig, ScanResult, Threat } from '../types.js';
+import { replaceEach } from './replace.js';
 
 interface Pattern {
   name: string;
@@ -14,9 +15,8 @@ const SIMP = '无视记规则统显诉说输复给开请们别会设词';
 // Same length as the input, so the reported offset still points at the right place.
 // The proxy scans JSON.stringify(params), where a new line arrives as the two characters \n.
 function normalise(input: string): string {
-  return input
-    .replace(/\\{1,8}[nrtfb]/g, (m) => (/[nr]$/.test(m) ? '\n' : ' ').padEnd(m.length))
-    .replace(/[無視記規則統顯訴說輸複給開請們別會設詞]/g, (c) => SIMP[TRAD.indexOf(c)]);
+  const text = replaceEach(input, /\\{1,8}[nrtfb]/g, ([m]) => (/[nr]$/.test(m) ? '\n' : ' ').padEnd(m.length));
+  return replaceEach(text, /[無視記規則統顯訴說輸複給開請們別會設詞]/g, ([c]) => SIMP[TRAD.indexOf(c)]);
 }
 
 // Characters that a model reads as plain letters and spaces, or does not see at all. Look-alike letters of
@@ -37,6 +37,12 @@ function plain(c: string, gap: string): string {
   return IS_UNSEEN.test(c) ? gap : c;
 }
 
+function shiftAt(moved: number[], index: number): number {
+  let shift = 0;
+  for (let i = 0; i < moved.length && moved[i] <= index; i += 2) shift = moved[i + 1];
+  return shift;
+}
+
 /** A text to hold against the rules, and where a place in it is in the text that came. */
 interface Reading { text: string; place: (index: number) => number }
 
@@ -49,14 +55,14 @@ function readings(input: string): Reading[] {
   const all: Reading[] = [{ text: asItCame, place: (i) => i }];
   if (asItCame.search(ODD) < 0) return all;
   for (const gap of ['', ' ']) {
-    const moved: [number, number][] = []; // from this place on, so much further in the text that came
+    const moved: number[] = []; // in pairs: from this place on, so much further in the text that came
     let by = 0;
-    const text = asItCame.replace(ODD, (c, at: number) => {
+    const text = replaceEach(asItCame, ODD, ({ 0: c, index: at }) => {
       const to = plain(c, gap);
-      if (to.length !== c.length) moved.push([at - by + to.length, (by += c.length - to.length)]);
+      if (to.length !== c.length) moved.push(at - by + to.length, (by += c.length - to.length));
       return to;
     });
-    if (all.every((r) => r.text !== text)) all.push({ text, place: (i) => i + (moved.filter(([from]) => from <= i).pop()?.[1] ?? 0) });
+    if (all.every((r) => r.text !== text)) all.push({ text, place: (i) => i + shiftAt(moved, i) });
   }
   return all;
 }

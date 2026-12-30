@@ -1,9 +1,10 @@
 import { isObject, mapText } from '../proxy/message.js';
 import type { FilterConfig } from '../types.js';
+import { replaceEach } from './replace.js';
 
 /** `inFile`: what to do instead where the text is the bytes of a file. */
 type FilterPattern = { name: string; cut: (text: string) => string; inFile?: (text: string) => string };
-const all = (regex: RegExp, replacement: string) => (text: string) => text.replace(regex, replacement);
+const all = (regex: RegExp, replacement: string) => (text: string) => replaceEach(text, regex, () => replacement);
 
 /**
  * For a long run that only counts with a tail behind it. The regex reads each run once, with the tail (its first
@@ -11,7 +12,7 @@ const all = (regex: RegExp, replacement: string) => (text: string) => text.repla
  * every character of the run.
  */
 const withTail = (regex: RegExp, replacement: string) => (text: string) =>
-  text.replace(regex, (whole: string, tail?: string) => (tail ? replacement : whole));
+  replaceEach(text, regex, ([whole, tail]) => (tail ? replacement : whole));
 
 /** From each BEGIN line to the next END line. No END after a BEGIN means there is none after a later one either. */
 function cutPrivateKeys(text: string): string {
@@ -32,9 +33,10 @@ function cutPrivateKeys(text: string): string {
  * Phone numbers with a country code: 8 to 15 digits in groups. Not the +0800 of a time, and not a row of
  * figures such as "+1.23 4.56 7.89": after the first two groups, a group of one digit ends the number.
  */
-const cutPhones = (text: string) => text.replace(
+const cutPhones = (text: string) => replaceEach(
+  text,
   /(?<!\d)(?!(?<=\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?[ ]?)\+1[0-4](?:00|15|30|45)(?!\d))\+[1-9]\d{0,14}(?!\d)\)?(?:(?:[^\S\r\n]|[.-]){0,3}\(?\d{1,15}(?!\d)\)?){0,8}/g,
-  (whole) => {
+  ([whole]) => {
     if (/^\+\d+\.\d+[ -]+\d+\.\d/.test(whole)) return whole; // figures
     let digits = 0, end = 0, groups = 0;
     for (const group of whole.matchAll(/\d+\)?/g)) {
@@ -59,9 +61,10 @@ const CODE = new RegExp(String.raw`^(?:${[
   String.raw`\$\{[A-Za-z_]\w*\}|\$[A-Z][A-Z_]*|<[a-z][\w-]*>`,
   String.raw`undefined|required|optional|Optional|boolean|Promise<\w+>|(?:string|str|bytes|null|undefined|None)(?:\|(?:string|str|bytes|null|undefined|None))+`,
 ].join('|')})[;,)]*$`);
-const cutSecrets = (text: string) => text.replace(
+const cutSecrets = (text: string) => replaceEach(
+  text,
   /(?:password|passwd|secret|token|api_?key|apikey|auth)\s*[=:]\s*(["']?)(?!\[)([^\s"'\[]{8,})/gi,
-  (whole, quote: string, value: string) => (!quote && CODE.test(value) ? whole : '[SECRET_REDACTED]'),
+  ([whole, quote, value]) => (!quote && CODE.test(value) ? whole : '[SECRET_REDACTED]'),
 );
 
 // PII detection patterns
@@ -161,10 +164,8 @@ export class OutputFilter {
     if (config?.customPatterns) {
       for (const p of config.customPatterns) {
         try {
-          this.patterns.push({
-            name: p.name,
-            cut: all(new RegExp(p.pattern, 'g'), p.replacement),
-          });
+          const regex = new RegExp(p.pattern, 'g');
+          this.patterns.push({ name: p.name, cut: (text) => text.replace(regex, p.replacement) }); // may use $1
         } catch { /* skip invalid regex */ }
       }
     }

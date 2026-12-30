@@ -122,6 +122,15 @@ for (const kind of ['stdio', 'serve'] as const) {
     assert.equal(reached(p, '"method":"x"'), 0);
   });
 
+  await T2('24 million letters in short words, or with unseen ones between them, do not use up the memory', async () => {
+    const p = await run(kind, { mode: 'external', brain: false });
+    for (const [id, q, n] of [[1, '1 ', 12e6], [2, 'a\u200b', 12e6], [3, '\\n', 10e6]] as const) {
+      await p.send(call(id, 'repeat', { q, n }));
+      assert.equal(textOf(await answer(p, id, 40_000)) === q.repeat(n), true, `${JSON.stringify(q)}: ${p.screen().slice(-300)}`);
+    }
+    await p.send(call(4, 'echo', { q: 'still here' }));
+    assert.equal(textOf(await answer(p, 4)), 'still here');
+  });
   await T2('40 MB without the end of a line ends that session with an error; 20 MB in one line passes', async () => {
     const p = await run(kind, { mode: 'external', brain: false });
     const other = kind === 'serve' ? await connect(p.port) : null;

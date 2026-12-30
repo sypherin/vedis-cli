@@ -66,6 +66,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     silent: () => {},
     echo: () => answer({ result: text(m.params.arguments.q) }),
     // 40 MB and never the end of a line.
+    repeat: () => answer({ result: text(m.params.arguments.q.repeat(m.params.arguments.n)) }),
     noLineEnd: () => { for (let i = 0; i < 40; i++) process.stdout.write('x'.repeat(1024 * 1024)); },
     big: () => answer({ result: text('b'.repeat(20 * 1024 * 1024)) }),
     megabytes: () => answer({ result: text(`WAIT3000 ${m.params.arguments.q} ` + 'm'.repeat(1024 * 1024)) }),
