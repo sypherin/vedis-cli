@@ -149,6 +149,37 @@ async function main() {
     });
   });
 
+  const path = (rule: string, args: Record<string, unknown>) =>
+    new PolicyEngine({ tools: { constrained: [{ name: 'read_file', rules: [{ path_must_match: rule }] }] } } as PolicyConfig).check('read_file', args).allowed;
+
+  await t('the path rule looks at the place a path leads to', () => {
+    for (const p of ['/work/../etc/shadow', '/work//../etc/shadow', '/work/a/../../etc/shadow', '/work/./../etc/shadow', '/work/..', '/work/%2e%2e/etc/shadow',
+      '/work/.%2E/etc/shadow', '/work%2f..%2fetc/shadow', '/work/%252e%252e/etc/shadow', '/work\\..\\etc\\shadow', '/work/..%5c..%5cetc', '//work/a', '/etc//work/a']) {
+      assert.equal(path('/work/*', { path: p }), false, p);
+    }
+    for (const key of ['file_path', 'filePath', 'uri', 'url', 'filename']) assert.equal(path('/work/*', { [key]: '/work/../etc/shadow' }), false, key);
+    assert.equal(path('file:///work/*', { uri: 'file:///work/../etc/shadow' }), false);
+    assert.equal(path('file:///work/*', { uri: 'file:/work/a' }), false);
+    assert.equal(path('https://example.com/docs/*', { url: 'https://example.com/docs/../admin' }), false);
+    assert.equal(path('https://example.com/docs/*', { url: 'https://example.com/docs/%2e%2e/admin' }), false);
+    assert.equal(path('work/*', { path: 'work/../../x' }), false);
+    assert.equal(path('C:\\work\\*', { path: 'C:\\work\\..\\Windows\\a' }), false);
+  });
+
+  await t('the path rule lets every path inside through, however it is written', () => {
+    for (const p of ['/work/a.txt', '/work/a/../b.txt', '/work//a.txt', '/work/./a', '/work/', '/work/a..b', '/work/...', '/work/..a', '/work/100%.txt', '/work/50%20off.txt', '/work/%E4%B8%AD', '/work/a b?c#d', '/work/漢']) {
+      assert.equal(path('/work/*', { path: p }), true, p);
+    }
+    assert.equal(path('./work/*', { path: './work/a' }), true);
+    assert.equal(path('../shared/*', { path: '../shared/a' }), true);
+    assert.equal(path('*.txt', { path: '../notes.txt' }), true);
+    assert.equal(path('*', { path: '../../anything' }), true);
+    assert.equal(path('C:\\work\\*', { path: 'C:\\work\\a.txt' }), true);
+    assert.equal(path('file:///work/*', { uri: 'file:///work/a.txt' }), true);
+    assert.equal(path('https://example.com/docs/*', { url: 'https://example.com/docs/a?next=/../../b//c' }), true);
+    assert.equal(path('/work/*', { other: '/etc/shadow' }), true);
+  });
+
   rmSync(dir, { recursive: true, force: true });
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} policy fail-mode tests pass`);

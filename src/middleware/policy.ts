@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import { oneLine } from '../proxy/message.js';
 import type { PolicyConfig, PolicyDecision } from '../types.js';
 
@@ -95,6 +96,20 @@ function globMatch(pattern: string, value: string): boolean {
   return regex.test(value);
 }
 
+/**
+ * The place a path or address leads to: `..`, `.`, doubled and back slashes worked out, also when they are
+ * written as %2e, %2f and %5c (or that once more encoded). The query of a web address is left as it is.
+ */
+function placeOf(path: string): string {
+  const scheme = /^[a-z][a-z0-9+.-]+:(?:\/\/[^/\\?#]*)?/i.exec(path)?.[0] ?? '';
+  const place = path.slice(scheme.length);
+  const cut = scheme && !/^file:/i.test(scheme) ? place.search(/[?#]/) : -1;
+  const main = (cut < 0 ? place : place.slice(0, cut))
+    .replace(/%(?:25)*(2e|2f|5c)/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\/g, '/');
+  return scheme + (main && posix.normalize(main)) + (cut < 0 ? '' : place.slice(cut));
+}
+
 function checkConstraint(
   toolName: string,
   args: Record<string, unknown>,
@@ -105,7 +120,8 @@ function checkConstraint(
     const pathArgs = ['path', 'file_path', 'filePath', 'uri', 'url', 'filename'];
     for (const key of pathArgs) {
       const val = args[key];
-      if (typeof val === 'string' && !globMatch(rule['path_must_match'] as string, val)) {
+      const rulePath = rule['path_must_match'];
+      if (typeof val === 'string' && !(globMatch(rulePath, val) && globMatch(placeOf(rulePath), placeOf(val)))) {
         return {
           allowed: false,
           reason: `Tool "${toolName}" path "${val}" doesn't match constraint "${rule['path_must_match']}"`,
