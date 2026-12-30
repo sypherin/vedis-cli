@@ -95,8 +95,10 @@ for (const kind of ['stdio', 'serve'] as const) {
     const refused = p.out.filter((m) => m.error).length;
     assert.ok(refused >= 2 && refused <= 8, `${refused} refused`);
     assert.equal(new Set(p.out.map((m) => m.id)).size, 40);
-    await p.send(call('after', 'fine', { q: 'y'.repeat(900_000) }));
-    assert.equal(textOf(await answer(p, 'after')), 'fine');
+    void p.send(call('one', 'fine', { q: `WAIT900 ${'y'.repeat(900_000)}` })); // there is room again, for two together too
+    await until(() => seen.bodies.length - before > 40 - refused, 'the AI to have it');
+    await p.send(call('two', 'fine', { q: 'y'.repeat(900_000) }));
+    for (const id of ['one', 'two']) assert.equal(textOf(await answer(p, id)), 'fine');
   });
 
   await T2('45 answers of 1 MB at once: those without room become an error, the order stays', async () => {
