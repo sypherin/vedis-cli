@@ -35,6 +35,10 @@ const ask = (port: number, path: string, { host = '127.0.0.1', headers = {}, met
   req.end(body);
 });
 const postPath = (p: Proxy) => /data: (\/message\S+)/.exec(p.raw())![1];
+/** A client that opens a session and then does not read. */
+const sleepy = (port: number) => new Promise<{ path: string; res: IncomingMessage }>((resolve, reject) => {
+  request({ host: '127.0.0.1', port, path: '/sse' }, (res) => res.once('data', (d) => { res.pause(); resolve({ res, path: /data: (\/message\S+)/.exec(String(d))![1] }); })).on('error', reject).end();
+});
 
 for (const kind of ['stdio', 'serve'] as const) {
   const T2 = (name: string, fn: () => Promise<void>) => T(`${kind}: ${name}`, fn);
@@ -402,9 +406,7 @@ await T('serve: a message over 1 MB gets an answer that says so, and the next on
 });
 await T('serve: 8 clients that do not read their large answers: those with the most unread are ended, the others go on', async () => {
   const p = await run('serve', { brain: false });
-  const slow = await Promise.all(Array.from({ length: 8 }, () => new Promise<{ path: string; res: IncomingMessage }>((resolve, reject) => {
-    request({ host: '127.0.0.1', port: p.port, path: '/sse' }, (res) => res.once('data', (d) => { res.pause(); resolve({ res, path: /data: (\/message\S+)/.exec(String(d))![1] }); })).on('error', reject).end();
-  })));
+  const slow = await Promise.all(Array.from({ length: 8 }, () => sleepy(p.port)));
   for (const [i, { path }] of slow.entries()) {
     await ask(p.port, path, { method: 'POST', body: i === 0 ? call(1, 'repeat', { q: 'b'.repeat(1024), n: 10 * 1024 }) : call(1, 'big') }); // 10 MB, then 20
     await until(() => p.audit().filter((e) => e.direction === 'response' && /^(?:big|repeat)$/.test(e.tool ?? '')).length === i + 1, `answer ${i}`, 20_000);
@@ -420,6 +422,30 @@ await T('serve: 8 clients that do not read their large answers: those with the m
   for (const { res } of slow) res.destroy();
 });
 const EVIL = 'http://evil.example';
+await T('serve: a very large answer to one client ends no other session; if it is not read, its own session goes', async () => {
+  const p = await run('serve', { brain: false });
+  const behind = await sleepy(p.port), greedy = await sleepy(p.port);
+  const answered = (n: number) => until(() => p.audit().filter((e) => e.direction === 'response' && e.tool === 'repeat').length === n, `answer ${n}`, 20_000);
+  const there = async (path: string) => (await ask(p.port, path, { method: 'POST', body: call(2, 'fine') })).status === 202;
+  const large = { q: '\u6f22'.repeat(1024), n: 23 * 1024 }; // 69 MB
+  await ask(p.port, behind.path, { method: 'POST', body: call(1, 'repeat', { q: 'b'.repeat(1024), n: 12 * 1024 }) });
+  await answered(1);
+  await p.send(call('large', 'repeat', large)); // this one reads
+  assert.equal(textOf(await answer(p, 'large', 20_000)).length, 23 * 1024 * 1024);
+  assert.doesNotMatch(p.screen(), /ended/);
+  assert.ok(await there(behind.path), 'the client with 12 MB unread was ended');
+  await ask(p.port, greedy.path, { method: 'POST', body: call(1, 'repeat', large) });
+  await answered(3);
+  await p.send(call('next', 'echo', { q: 'hello' }));
+  assert.equal(textOf(await answer(p, 'next')), 'hello');
+  assert.equal(p.screen().match(/ended: the client does not read what it is sent/g)?.length, 1);
+  assert.ok(await there(behind.path), 'the client with 12 MB unread was ended');
+  assert.ok(!await there(greedy.path), 'the client with 69 MB unread is still there');
+  let got = 0;
+  behind.res.on('data', (c: Buffer) => { got += c.length; }).resume();
+  await until(() => got > 12 * 1024 * 1024, 'the 12 MB', 10_000);
+  behind.res.destroy();
+});
 await T('serve: a web page of another address is refused at /sse, /message and /api, and the screen says why', async () => {
   const p = await run('serve', { brain: false });
   const pages = [EVIL, 'null', 'http://localhost:1', `https://localhost:${p.port}`, `http://localhost:${p.port}.evil.example`, `http://evil.example:${p.port}`, `http://127.0.0.2:${p.port}`, ''];

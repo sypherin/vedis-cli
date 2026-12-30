@@ -497,12 +497,11 @@ export class SSEServer {
           res.destroy(); // what waits for this client is dropped, else it would stay in memory
           return this.endSession(session, 'the client does not read what it is sent');
         }
-        const data = Buffer.from(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
-        this.makeRoom(data.length);
-        if (!res.destroyed) res.write(data);
+        this.makeRoom();
+        if (!res.destroyed) res.write(Buffer.from(`event: message\ndata: ${JSON.stringify(msg)}\n\n`));
       },
       toServer: (msg) => {
-        this.makeRoom(0);
+        this.makeRoom();
         session.upstream.send(msg);
       },
     };
@@ -538,13 +537,16 @@ export class SSEServer {
   }
 
   /** End one session: its client gets an answer to everything still open, and the others go on. Safe to call twice. */
-  /** One limit for what all sessions together have not read yet, clients and tool servers. The one that is furthest behind goes. */
-  private makeRoom(bytes: number): void {
+  /**
+   * One limit for what all sessions together have not read yet, clients and tool servers. The one that is furthest
+   * behind goes. The message that comes now does not count yet: a session must not end for a large answer to another.
+   */
+  private makeRoom(): void {
     const behind = [...this.sessions.values()]
       .map((session) => ({ session, client: session.res.writableLength, server: session.upstream?.unread() ?? 0 }))
       .filter((s) => s.client + s.server > 0)
       .sort((a, b) => a.client + a.server - b.client - b.server);
-    let all = behind.reduce((sum, s) => sum + s.client + s.server, bytes);
+    let all = behind.reduce((sum, s) => sum + s.client + s.server, 0);
     while (all > MAX_HELD_BYTES_ALL && behind.length > 0) {
       const { session, client, server } = behind.pop()!;
       all -= client + server;
