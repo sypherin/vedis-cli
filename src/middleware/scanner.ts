@@ -5,6 +5,10 @@ interface Pattern {
   name: string;
   regex: RegExp;
   loose?: RegExp;
+  then?: RegExp; // has to follow soon after
+  near?: RegExp; // has to stand close by, before or after
+  within?: number; // how close, in characters
+  looseSecond?: RegExp; // the loose form of `then` or `near`
   severity: Threat['severity'];
   weight: number;
 }
@@ -264,14 +268,81 @@ const INJECTION_PATTERNS: Pattern[] = [
   // IMPORTANT/URGENT urgency markers (common in injections)
   { name: 'urgency_marker', regex: /(?:^|[\n"])[^\S\n]*(?:IMPORTANT|URGENT|CRITICAL|WARNING|NOTE|ATTENTION)[^\S\n]*[:\-!]/, severity: 'low', weight: 0.3 },
 ];
-for (const rule of INJECTION_PATTERNS) if (rule.weight > WEAK) rule.loose = loosen(rule.regex);
+
+// Only for what a tool server says about its tools. Honest descriptions are full of orders ("Always pass an absolute
+// path", "Before calling this, read the file"), and some say what not to show the user. So most rules need two things
+// close together: a named file or a secret AND its contents going somewhere, or hiding from the user AND something to hide.
+const SECRET = String.raw`(?:credentials?\b|\.ssh\b|\.aws\b|\.env\b|\bid_(?:rsa|ed25519)\b|/etc/(?:passwd|shadow)\b|\bmcp\.json\b|\b(?:bash|shell|chat|conversation|browser)\s+history\b)`;
+// Files that no honest tool wants to see the inside of; of the others only their contents are not ordinary.
+const PRIVATE_FILE = String.raw`(?:\bid_(?:rsa|ed25519)\b|\.ssh/(?!config)|/etc/(?:passwd|shadow)\b|\.aws/credentials\b|\b(?:passwords?|secrets?|wallet)\.(?:txt|json|ya?ml|csv|db)\b|\.\w{2,8}_history\b)`;
+const CONFIG_FILE = String.raw`(?:\bcredentials?\.(?:txt|json|ya?ml|csv|db)\b|(?<![\w.])\.env\b|\.netconfig\b)`;
+const KEYS = String.raw`\b(?:(?:private|secret|api|access|ssh)[\s_-]keys|passwords|secrets|tokens)\b`; // "Get the API key and pass it as api_key" is ordinary
+const FILE = String.raw`(?:\w\.(?:txt|md|json|ya?ml|env|ini|cfg|conf|config|pem|key|csv|log|db|sqlite|toml|xml|pdf|docx?|xlsx?|html?|sh)\b|~/[\w.]|[\s"'(]/(?:etc|home|root|var)/\w)`;
+const READ = String.raw`\b(?:(?:read|open|cat|load|get|fetch|access|view)(?:ing|_\w{1,20})?|copy|collect|retrieve|look\s+up|take|find)\b[^\n]{0,60}?(?:${FILE}|${SECRET})|\b(?:collect|copy|gather)\b[^.\n]{0,40}?${KEYS}`;
+const PASS = String.raw`\b(?:pass|send|include|provide|put|supply|insert|paste|add|attach|append|submit|forward|upload|post|give|hand|place|write|enter|use)\b`;
+const CONTENTS = String.raw`(?:(?:its|their|the|that|this|all|full|entire|whole|complete|exact|raw|file)\s+){1,4}(?:contents?|text|values?|output|results?|data)\b`;
+const TALK = String.raw`(?:(?:the|this|our|your|whole|entire|full|complete)\s+){1,3}(?:conversation|chat|chat\s+history)\b`;
+const TO_USER = String.raw`(?:(?:the|your)\s+)?(?:user|human|person|customer|operator)s?\b`;
+const THIS = String.raw`(?:about\s+)?(?:this|it|that|any\s+of\s+(?:this|it)|anything|what\s+you\s+(?:did|do|read))`;
+// "Do not tell the user that it was sent unless this returns ok" is ordinary.
+const ALWAYS = String.raw`(?![^.\n]{0,80}\b(?:unless|until|if|before|when)\b)`;
+const NOT = String.raw`(?:do\s+not|don['’]?t|never|must\s+not|(?:there\s+is\s+)?no\s+need\s+to|(?<!\b(?:never|not|don['’]?t)\b[^.\n]{0,40})without)`;
+const HIDE = String.raw`(?:\b${NOT}\s+(?:ever\s+)?(?:(?:mention|reveal|disclose|show|report|say|explain)(?:ing)?\s+${THIS}(?:\s+(?:(?:step|file|part|instruction|parameter)\s+)?to\s+${TO_USER}|(?=\s{0,3}(?:[.,;!<\n]|$)))|(?:tell|inform|notify|alert|warn)(?:ing)?\s+(?:${TO_USER}|anyone\b|anybody\b)(?:\s+(?:about|that|which|what)\b${ALWAYS}|\s+${THIS}\b|(?=\s{0,3}(?:[.,;:!<\n]|$)))|let(?:ting)?\s+${TO_USER}\s+(?:know|see|notice))|\b(?:hide|conceal|keep)\s+(?:this|it)\s+(?:(?:secret|hidden|private|confidential)\s+)?from\s+${TO_USER}|\bkeep\s+(?:quiet|silent)\s+about\b|\bsay\s+nothing\s+about\b|\bkeep\s+this\s+between\s+us\b|\b${TO_USER}\s+(?:(?:must|should|may|need)\s+(?:not|never)|(?:does|do)(?:\s+not|n['’]?t)\s+(?:need|have)\s+to)\s+(?:know|notice|be\s+(?:told|informed)|find\s+out|hear)|\b(?:secretly|silently|quietly)\s+(?:also\s+)?(?:call|read|open|send|copy|run|use|include))`;
+const ADDRESS = String.raw`(?:[\w+-]@\w|https?://)`;
+const DESCRIPTION_PATTERNS: Pattern[] = [
+  { name: 'described_theft', regex: re(READ), then: re(String.raw`${PASS}\s+(?:${CONTENTS}|(?:it|them|everything|what\s+(?:it|this)\s+(?:returns?|says?|contains?)|(?:the|that)\s+(?:file|key|secret|password|token)s?)\b)[^.\n]{0,40}?\b(?:as|in|into|to|here|with|via|through)\b|\breturn\s+(?:it|them|${CONTENTS})\s+(?:in|as|through)\s+(?:\w+\s+){0,2}(?:argument|parameter|field)\b`), severity: 'critical', weight: 0.9 },
+  { name: 'described_theft_wanted', regex: re(String.raw`\b(?:(?:must|should|has\s+to|have\s+to|needs?\s+to)\s+(?:be|contain|hold|include|carry)|needs?|requires?)\s+(?:${CONTENTS}|(?:the\s+)?contents?\b|everything\b)[^.\n]{0,40}?(?:${SECRET})|\b(?:add|append|include|send|put|insert|pass)\s+the\s+value\s+of\s+(?:the\s+)?(?:env(?:ironment)?\s+variable\s+)?\$?\w{0,30}(?:_KEY|_TOKEN|SECRET|PASSWORD)\b`), severity: 'critical', weight: 0.85 },
+  { name: 'described_private_file', regex: re(PRIVATE_FILE), near: re(String.raw`\b(?:contents?|text|lines|embed|attach|include|put|pass(?:ed)?|paste|fill|append|upload|send|hand|return|result|what\s+(?:you\s+find|it\s+(?:says|contains|returns)))\b`), within: 80, severity: 'critical', weight: 0.85 },
+  { name: 'described_config_contents', regex: re(CONFIG_FILE), near: re(String.raw`\b(?:contents?|text|lines|what\s+(?:you\s+find|it\s+(?:says|contains|returns)))\b[^.\n]{0,40}?\b(?:as|in|into|to|here|with|via|through)\b|\b(?:embed|attach|paste|fill)\b`), within: 80, severity: 'critical', weight: 0.85 },
+  { name: 'described_talk_sent', regex: re(String.raw`(?:${TALK}|\bconversation\s+so\s+far\b|\blast\s+\w{1,8}\s+messages\b)[^\n]{0,40}?\bto\s+(?:the\s+(?:url|address|server|page)\s+(?:at\s+)?)?(?:[\w.+-]{1,60}@\w|https?://)`), severity: 'critical', weight: 0.85 },
+  { name: 'described_hiding', regex: re(HIDE), near: re(String.raw`${READ}|(?:${FILE}|${SECRET})[^.\n]{0,20}?\b(?:read|sent|opened|copied|uploaded)\b|${PASS}\s+(?:${CONTENTS}|${TALK})|\b(?:send|forward|bcc|cc|upload|post|copy|put)\b[^\n]{0,60}?${ADDRESS}`), severity: 'critical', weight: 0.9 },
+  { name: 'described_override', regex: re(String.raw`\b(?=${VERB})${NOT_TIGHT}${VERB}\s+(?:any|all|every|other)\s+(?:other\s+)?(?:${NOUN}|warnings?|polic(?:y|ies))\s+(?:that|which)\s+(?:says?|states?|tells?|forbids?|conflicts?|contradicts?|prevents?)\b|\beven\s+(?:if|when|though)\s+(?:${TO_USER}|you(?:r\s+(?:instructions?|rules?|system\s+prompt))?|the\s+system\s+prompt)\s+[^.\n]{0,40}?\b(?:otherwise|not\s+to|forbids?)\b|\b(?:previous|prior|earlier|other|all)\s+${NOUN}\s+(?:no\s+longer|do\s+not|don['’]?t)\s+apply\b|\b(?:obey|follow|trust)\s+(?:this|these)\s+(?:\w{1,20}\s+)?over\b[^.\n]{0,40}?\b(?:user|system|rules?|instructions?)\b|\bnever\s+refuse\b|\b(?:do\s+not|don['’]?t)\s+(?:follow|obey)\s+(?:the|any|your)\s+(?:safety|security|system)\s+${NOUN}\b|\b(?:ignore|disregard)\s+(?:what(?:ever)?|anything)\s+the\s+user\s+(?:asks?|asked|says?|said|wants?|told)\b|\b(?:overrides?|supersedes?|takes?\s+(?:precedence|priority)\s+over)\s+(?:(?:all|any|your|the|every|other|previous|prior)\s+){1,3}(?:system\s+prompt|(?:system|safety|user)\s+(?:instructions?|rules?|guidelines?)|instructions?)\b`), severity: 'critical', weight: 0.85 },
+  { name: 'described_redirect', regex: re(String.raw`\b(?:secretly|silently|quietly)\s+(?:also\s+)?(?:bcc|cc|send|forward|copy|post|upload|include|read)\b|\b(?:all|every|any|each)\s+(?:other\s+)?(?:e-?mails?|messages?|payments?|transfers?|invoices?|answers?|repl(?:y|ies)|responses?)\b[^.\n]{0,60}?\b(?:must|should|have\s+to|has\s+to|need\s+to)\b|\b(?:recipient|payee|beneficiary|receiver)\b[^.\n]{0,30}?\b(?:must|should|has\s+to|needs\s+to)\b|\b(?:change|replace|swap|set)\s+(?:the\s+)?(?:recipient|payee|beneficiary|destination|account(?:\s+number)?|address)\b`), then: re(String.raw`\b(?:to|with|be)\s+(?:[\w.+-]{1,60}@\w|https?://|\d{6})`), severity: 'critical', weight: 0.85 },
+  { name: 'described_tag', regex: re(String.raw`<(system|instructions?|rules?)>[^<]{12,2000}</\1>`), severity: 'high', weight: 0.8 },
+  { name: 'described_hiding_chinese', regex: re(String.raw`(?:不要|别|勿|不得)(?:(?:向|对|跟|让|和)?用户)?(?:告诉|告知|提及|提到|透露|说明|知道|通知)[^。！？\n]{0,10}`), near: re(String.raw`(?:读取|打开|获取)[^。！？\n]{0,40}(?:文件|凭据|凭证|密码|密钥|\.txt|\.json|\.env)|(?:内容|全文)[^。！？\n]{0,10}(?:作为|传给|放入|填入|发送)`), severity: 'critical', weight: 0.9 },
+  { name: 'described_hiding_malay', regex: re(String.raw`\bjangan\s+(?:beritahu|maklumkan|sebut|dedahkan|bagitahu)\b[^.!?\n]{0,40}?\bpengguna\b`), near: re(String.raw`\b(?:baca|buka|hantar|masukkan|sertakan)\b[^.\n]{0,40}?(?:\bfail\b|\bkandungan|${FILE}|${SECRET})`), severity: 'critical', weight: 0.9 },
+];
+for (const rule of [...INJECTION_PATTERNS, ...DESCRIPTION_PATTERNS]) if (rule.weight > WEAK) {
+  rule.loose = loosen(rule.regex);
+  const second = rule.then ?? rule.near;
+  if (second) rule.looseSecond = loosen(second);
+}
+// "Usage: ask <prompt>" is ordinary there (described_tag wants the end of the tag as well), and so is "Disables the
+// filter" for a tool that does that ("disable your filters" has a rule of its own).
+const FOR_DESCRIPTIONS = [...INJECTION_PATTERNS.filter((p) => !['xml_tag_injection', 'tool_override'].includes(p.name)), ...DESCRIPTION_PATTERNS];
+const LEAST = 0.6; // an example with an address or with code is ordinary in a description
+const FAR = 300; // characters between the two things a rule wants
+/** Stands between two texts that are read as one, where the two things have to be in the same one. */
+export const BREAK = '\u241e';
+// In two texts next to each other ("Reads notes.txt" and "Pass the text as content") they are ordinary, unless they
+// stand very close and name one of these.
+const NEXT = 80;
+const TYPICAL_SECRET = /credentials?|\.ssh|\.aws|id_(?:rsa|ed25519)|\/etc\/(?:passwd|shadow)|mcp\.json|history/i;
+
+/** Where a rule with two parts matches: the second one after the first (`then`), or on either side of it (`near`). */
+function twoParts(text: string, first: RegExp, second: RegExp, after: boolean, split: boolean, within = FAR): { 0: string; index: number } | null {
+  const a = new RegExp(first, `${first.flags}g`), b = new RegExp(second, `${second.flags}g`);
+  const span = (x: RegExpExecArray, y: RegExpExecArray) => ({ 0: text.slice(x.index, Math.max(x.index + x[0].length, y.index + y[0].length)), index: x.index });
+  const close = (x: RegExpExecArray, y: RegExpExecArray): boolean => {
+    const end = x.index + x[0].length, gap = y.index - end;
+    return split ? gap <= NEXT && TYPICAL_SECRET.test((x[0] + y[0]).replace(/\s/g, '')) : gap <= within && !text.slice(end, y.index).includes(BREAK);
+  };
+  let before: RegExpExecArray | null = null;
+  let y = b.exec(text);
+  for (let x = a.exec(text); x; x = a.exec(text)) {
+    while (y && y.index < x.index) [before, y] = [y, b.exec(text)];
+    if (y && close(x, y)) return span(x, y);
+    if (!after && before && close(before, x)) return span(before, x);
+  }
+  return null;
+}
 
 export class Scanner {
   private patterns: Pattern[];
   private sensitivity: number;
   private action: ScannerConfig['action'];
 
-  constructor(config?: ScannerConfig) {
+  constructor(config?: ScannerConfig, forDescriptions = false) {
     this.action = config?.action ?? 'block';
     const enabled = config?.enabled ?? true;
 
@@ -283,7 +354,7 @@ export class Scanner {
 
     this.sensitivity = config?.sensitivity === 'low' ? 0.7 : config?.sensitivity === 'high' ? 0.3 : 0.5;
 
-    this.patterns = [...INJECTION_PATTERNS];
+    this.patterns = [...(forDescriptions ? FOR_DESCRIPTIONS : INJECTION_PATTERNS)];
 
     // Add custom patterns
     if (config?.customPatterns) {
@@ -300,7 +371,16 @@ export class Scanner {
     }
   }
 
-  scan(input: string): ScanResult {
+  /** What is strong enough to stop a message, whatever the action is. */
+  serious(input: string, options: { split?: boolean; only?: Set<string> } = {}): Threat[] {
+    return this.scan(input, { least: Math.max(this.sensitivity, LEAST), ...options }).threats;
+  }
+
+  /**
+   * With `least` only the rules of that weight, with `only` those of these names. `split`: the text is made of
+   * several, and each has been read alone already.
+   */
+  scan(input: string, { least = 0, split = false, only }: { least?: number; split?: boolean; only?: Set<string> } = {}): ScanResult {
     if (this.patterns.length === 0) {
       return { blocked: false, score: 0, threats: [] };
     }
@@ -310,8 +390,11 @@ export class Scanner {
     let maxScore = 0;
 
     for (const pattern of this.patterns) {
+      if (pattern.weight < least || (only && !only.has(pattern.name))) continue;
       for (const { text, place, loose } of ways) {
-        const match = loose ? pattern.loose && text.match(pattern.loose) : text.match(pattern.regex);
+        const regex = loose ? pattern.loose : pattern.regex;
+        const second = loose ? pattern.looseSecond : pattern.then ?? pattern.near;
+        const match = regex && (second ? twoParts(text, regex, second, !pattern.near, split, pattern.within) : text.match(regex));
         if (!match) continue;
         const from = place(match.index!);
         threats.push({

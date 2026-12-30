@@ -14,6 +14,7 @@ const ask = (id: string, words: string) => ({ jsonrpc: '2.0', id, method: 'sampl
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   process.stderr.write(`GOT ${line}\n`);
   const m = JSON.parse(line);
+  if (m.params?.show) return out({ jsonrpc: '2.0', id: m.id, result: m.params.show }); // a list, as the test wants it
   if (Array.isArray(m) || m.method !== 'tools/call' || m.id === undefined) return;
   const id = m.id;
   const answer = (rest: object) => out({ jsonrpc: '2.0', id, ...rest });

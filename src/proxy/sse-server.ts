@@ -216,6 +216,7 @@ export class SSEServer {
         uptime: process.uptime(),
         scanned: this.statsCounter.scanned,
         blocked: this.statsCounter.blocked,
+        descriptions: this.guard.described,
       }));
       return;
     }

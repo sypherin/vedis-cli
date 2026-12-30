@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import chalk from 'chalk';
 import type { AuditEntry, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, Threat, VedisConfig, AuditThreat, ScanResult } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
+import { checkDescriptions, isDescribing } from '../middleware/descriptions.js';
 import { PolicyEngine } from '../middleware/policy.js';
 import { OutputFilter } from '../middleware/filter.js';
 import { BrainClient } from '../middleware/brain.js';
@@ -146,6 +147,9 @@ function tierForScore(score: number): 'low' | 'medium' | 'high' {
 
 export class Guard {
   private scanner: Scanner;
+  private describedScanner: Scanner;
+  /** How many tools, prompts and resources had an instruction in what is said about them. */
+  described = 0;
   private policy: PolicyEngine;
   private filter: OutputFilter;
   private brain: BrainClient;
@@ -159,6 +163,7 @@ export class Guard {
   ) {
     this.audit = (entry) => writeAudit({ ...entry, method: plainName(entry.method), ...(entry.tool !== undefined && { tool: plainName(entry.tool) }) });
     this.scanner = new Scanner(config.scanner);
+    this.describedScanner = new Scanner(config.scanner, true);
     this.policy = new PolicyEngine(config.policy);
     this.filter = new OutputFilter(config.filter);
     this.brain = new BrainClient(config.brain);
@@ -318,6 +323,7 @@ export class Guard {
   private async passAnswer(link: Link, m: JsonRpcResponse, pending: Pending, before: Promise<void>): Promise<void> {
     try {
       if (pending.method === 'tools/call') await this.checkAnswer(link, m, pending);
+      else if (isDescribing(pending.method) && isObject(m.result)) this.checkList(link, m, m.result, pending);
       if (link.ended) await before; // until then an answer does not wait for a slower one
       link.toClient(m);
     } catch {
@@ -449,6 +455,27 @@ export class Guard {
       redacted: c.filtered.length > 0 || c.redacted || Boolean(seed?.redacted),
       responseText: c.block ? null : responseTextOf(c.payload),
     });
+  }
+
+  /**
+   * What the tool server says about its tools, prompts and resources: every list, because a clean first one can be
+   * followed by another. A text with an instruction in it is replaced, in the actions `warn` and `log` only reported.
+   */
+  private checkList(link: Link, resp: JsonRpcResponse, answer: Record<string, unknown>, { method, startTime }: Pending): void {
+    const action = this.config.scanner?.action ?? 'block';
+    const { result, found } = checkDescriptions(method, answer, this.describedScanner, action === 'block');
+    resp.result = result;
+    for (const { name, rules, leftOut } of found) {
+      const tool = plainName(name);
+      const types = rules.map((t) => t.type).join(', ');
+      const did = action !== 'block' ? 'passed on' : leftOut ? 'left out, because the instruction is in its name' : 'replaced by a note';
+      const reason = `instruction in a description, ${did}`;
+      this.described++;
+      if (action !== 'log') console.error(chalk[action === 'block' ? 'red' : 'yellow'](`[vedis] ${action === 'block' ? 'REMOVED' : 'WARNING:'} an instruction in what the tool server says about ${tool} (${method}): ${types}. It was ${did}. ${this.described} so far.`));
+      const latencyMs = Date.now() - startTime;
+      this.audit({ timestamp: new Date().toISOString(), direction: 'response', method, tool, blocked: action === 'block', threats: rules.map(({ type }) => ({ type, location: 'description', length: 0 })), filtered: [], latencyMs, reason });
+      this.emitCall(link, { tool, verdict: action === 'block' ? 'deny' : 'flag', reason: `${reason}: ${types}`, policyHits: ['scanner:description'], latencyMs });
+    }
   }
 
   /**

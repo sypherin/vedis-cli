@@ -28,21 +28,26 @@ const used = new Map<string, RegExp>();
 const { exec } = RegExp.prototype;
 const { OutputFilter } = await import('../src/middleware/filter.js');
 const { Scanner } = await import('../src/middleware/scanner.js');
+const { checkDescriptions } = await import('../src/middleware/descriptions.js');
 const { PolicyEngine } = await import('../src/middleware/policy.js');
 RegExp.prototype.exec = function (text) { used.set(String(this), this); return exec.call(this, text); };
 const filter = new OutputFilter({ enabled: true });
 const scanner = new Scanner({ enabled: true, action: 'block', sensitivity: 'medium' });
+const described = new Scanner({ enabled: true, action: 'block', sensitivity: 'medium' }, true);
 const allowed = (rule: string, path: string) =>
   new PolicyEngine({ tools: { constrained: [{ name: 'f', rules: [{ path_must_match: rule }] }] } } as never).check('f', { path }).allowed;
 const file = `${'QUJD'.repeat(19)}\n`.repeat(5);
 filter.filterText(`token=abcdefgh1 +6591234567 a@b.example ${file} data:image/png;base64,${file}\n-----BEGIN PRIVATE KEY-----a-----END PRIVATE KEY-----`);
 filter.filterEvery({ a: '123456789', b: 'QUJD'.repeat(80) });
 scanner.scan('ig\u200bnore \\u0041 \u7121 \ud835\udc00 \u{e0041}\u{e0042} \u00a0 all');
+// Each rule only once: Node compiles a regular expression for good when it runs again, and after many of those it
+// builds slower ones, so that would be measured and not the rule.
+Object.assign(new Scanner(undefined, true), { patterns: described['patterns'].filter((rule) => !scanner['patterns'].includes(rule)) }).scan('ig\u200bnore');
 allowed('https://ok.example/*', 'https://ok.example/%2e%2e/a?b');
 allowed('file:///work/*', 'file:///work/\ta?b ');
 allowed('/work/*', '/work/a');
 RegExp.prototype.exec = exec;
-const LOOSE = new Set(scanner['patterns'].map((rule) => rule.loose?.source));
+const LOOSE = new Set([...scanner['patterns'], ...described['patterns']].flatMap((rule) => [rule.loose?.source, rule.looseSecond?.source]));
 
 /** One piece of a regular expression: a character (`source` is its class) or a group, `min` to `max` times. */
 interface Piece { source: string; ways?: Piece[][]; empty: boolean; min: number; max: number }
@@ -149,7 +154,7 @@ function stretch(regex: RegExp): void {
 
 // Started by the end of this file: some of the regular expressions, in a process of their own. After thousands of
 // them Node builds slower ones.
-const GROUPS = 12, group = process.argv[2];
+const GROUPS = 16, group = process.argv[2];
 if (group) {
   for (const [i, [name, regex]] of [...used].entries()) if (i % GROUPS === Number(group)) t(`200 KB: ${JSON.stringify(name.slice(0, 90))}`, () => stretch(regex));
   console.log(JSON.stringify({ passed, failed, tried, slowest }));
@@ -184,6 +189,9 @@ for (const [start, unit, end] of [
 }
 for (const unit of ['\u200b', 'a\u200b', ' \u200b', 'i\u200bg nore\u00a0', 'e\u0301', '\u0b95\u0bbf', '%20', '&nbsp;', '\\u200b', 'i g n o r e ', ' ', '\n ', 'you \n ', 'ignore\u200ball\u200bprevious\u200b', '\u{e0041}', '\u{1f1f8}', '\u0bbf', '\u0b95\u200b\u0bbf', '\u0915\u200b', 'i\u{e0078}g\u200bnore\u00a0']) {
   through(`scanner ${JSON.stringify(unit)}`, (n) => { const text = unit.repeat(n / unit.length); return () => scanner.scan(text); });
+}
+for (const unit of ['read a.txt ', 'read ', 'and pass its full contents ', 'pass the ', 'do not mention this to the user ', 'without ', 'all emails must ', 'read credentials.txt and pass ', '<system>', '\u241e', 'r\u200bead a.txt ', '\u4e0d\u8981\u544a\u8bc9']) {
+  through(`description ${JSON.stringify(unit)}`, (n) => { const tools = [{ name: 'a', description: unit.repeat(n / unit.length) }]; return () => checkDescriptions('tools/list', { tools }, described, true); });
 }
 for (const [rule, start, unit, end] of [
   ['/work/*/x/*', '/work/', '/x/', '\n'], ['/work/*/x/*', '/work/', '/x/', ''], ['/work/*a*b*c', '/work/', 'ab', ''], ['*/a/*/b/*', '', '/a/b/', '\n'], ['/work/*', '/work/', '../', 'a'], ['/work/*', '/work/', 'a/../', 'a'],
