@@ -41,7 +41,7 @@ export const ai = createServer((req, res) => {
 await new Promise<void>((r) => ai.listen(0, '127.0.0.1', r));
 const aiUrl = `http://127.0.0.1:${(ai.address() as AddressInfo).port}`;
 
-export interface Client { out: any[]; raw: () => string; send: (raw: string) => Promise<void> }
+export interface Client { out: any[]; raw: () => string; send: (raw: string) => Promise<number | void> } // `send` gives the status, over HTTP
 export interface Proxy extends Client { port: number; screen: () => string; audit: () => any[]; alive: () => boolean; code: () => number | null; stop: () => void; read: (on: boolean) => void; end: () => void }
 
 /** Cuts a stream into lines; a character can be spread over two chunks. */
@@ -59,7 +59,7 @@ export async function connect(port: number, ends = false): Promise<Client> {
   const take = lines((l) => { raw += l + '\n'; if (/^data: \/message/.test(l)) post = l.slice(6); else if (/^data: [[{]/.test(l)) out.push(JSON.parse(l.slice(6))); });
   void (async () => { for await (const c of stream.body!) take(c as Uint8Array); })().catch(() => {});
   await until(() => (ends ? /event: close/.test(raw) : post), 'the session');
-  return { out, raw: () => raw, send: async (body) => { await fetch(`http://127.0.0.1:${port}${post}`, { method: 'POST', body }).catch(() => {}); } };
+  return { out, raw: () => raw, send: (body) => fetch(`http://127.0.0.1:${port}${post}`, { method: 'POST', body }).then((r) => r.status, () => {}) };
 }
 
 export const UPSTREAM = `{ command: "${process.execPath}", args: ["--import", "tsx", "${join(ROOT, 'test', 'proxy-checks-upstream.ts')}"] }`;

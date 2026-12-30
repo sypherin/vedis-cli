@@ -84,9 +84,13 @@ for (const kind of ['stdio', 'serve'] as const) {
     if (kind === 'stdio') assert.deepEqual(order, [...order].sort((a, b) => a - b));
   });
 
-  await T2('40 calls of 900 KB at once: no more than 32 MB waits, every call gets one answer', async () => {
+  await T2('40 calls of 900 KB, waiting together: no more than 32 MB waits, every call gets one answer', async () => {
     const p = await run(kind);
-    await Promise.all(Array.from({ length: 40 }, (_, i) => p.send(call(i, 'fine', { q: `WAIT900 ${'y'.repeat(900_000)}` }))));
+    const before = seen.bodies.length;
+    for (let i = 0; i < 40; i++) {
+      void p.send(call(i, 'fine', { q: `WAIT5000 ${'y'.repeat(900_000)}` }));
+      if (i % 10 === 9 && i < 39) await until(() => seen.bodies.length - before > i, 'the AI to have them'); // `serve` reads up to 16 MB at once
+    }
     await until(() => p.out.length >= 40, 'all answers', 30_000);
     const refused = p.out.filter((m) => m.error).length;
     assert.ok(refused >= 2 && refused <= 8, `${refused} refused`);
@@ -318,6 +322,16 @@ await T('serve: tool servers that do not stop when asked are made to, and count 
   await sleep(5500);
   assert.equal(await visit(), 200);
 });
+await T('serve: 40 calls of 900 KB at once: what is accepted gets one answer, what is not gets status 503', async () => {
+  const p = await run('serve');
+  const told = await Promise.all(Array.from({ length: 40 }, (_, i) => p.send(call(i, 'fine', { q: `WAIT900 ${'y'.repeat(900_000)}` }))));
+  assert.ok(told.every((status) => status === 202 || status === 503), String(told));
+  const accepted = told.flatMap((status, i) => (status === 202 ? [i] : []));
+  await until(() => p.out.length >= accepted.length, 'all answers', 30_000);
+  await sleep(500);
+  assert.deepEqual(p.out.map((m) => m.id).sort((a, b) => a - b), accepted);
+});
+
 await T('serve: 20 sessions without a setting, each with its own answer', async () => {
   const p = await run('serve', { connected: false });
   const all = await Promise.all(Array.from({ length: 20 }, () => connect(p.port)));

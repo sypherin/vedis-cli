@@ -139,6 +139,7 @@ Limits, so that one client or tool server can't use up the machine:
 | Messages waiting in one session | 1000 messages or 32 MiB | The next one gets an error back |
 | One message from a tool server, or from the client in `vedis proxy` | 32 MiB | The session ends with an error. From a tool server at a web address: that call gets an error |
 | One message to `vedis serve` | 1 MiB | Status 413, and a line on screen |
+| Messages still arriving in one session of `vedis serve` | 16 MiB | Status 503, and a line on screen. Send it again later |
 | Open sessions in `vedis serve` | 20, or `server.maxSessions` | Status 503 |
 | Messages in one batch that get an answer | 100 | No answer for the rest |
 | Calls per minute, `rateLimit.requestsPerMinute` | 120, or your number | An error. Every message in a batch counts |
