@@ -263,11 +263,16 @@ export class Guard {
     }
     const method = oneLine(open.method);
     const reason = `cancelled ${open.sent ? 'after' : 'before'} it was sent`;
+    const latencyMs = Date.now() - open.startTime;
     console.error(chalk.yellow(`[vedis] ${reason[0].toUpperCase()}${reason.slice(1)}: ${open.tool ?? method}`));
     this.audit({
       timestamp: new Date().toISOString(), direction: 'request', method, tool: open.tool, blocked: false,
-      threats: [], filtered: [], latencyMs: Date.now() - open.startTime, reason,
+      threats: [], filtered: [], latencyMs, reason,
     });
+    if (open.sent && open.tool !== undefined) { // its answer will be dropped, so this is the one ingest record of the call
+      const { verdict = 'allow', policyHits, redacted, reason: found } = open.seed ?? {};
+      this.emitCall(link, { tool: open.tool, verdict, reason: found ? `${found}; ${reason}` : reason, policyHits, latencyMs, redacted });
+    }
     return !open.sent;
   }
 
@@ -405,7 +410,7 @@ export class Guard {
     record({ threats: forAudit(scan.threats), ...(ai.aiCheck && { aiCheck: ai.aiCheck }) });
 
     // Allowed (possibly flagged) — the ingest record is completed on the response path, which owns the
-    // verdict plus the response digest. A request that gets no response never emits a record.
+    // verdict plus the response digest, or when the client cancels it. A request that gets no response never emits a record.
     pending.seed = {
       tool, args,
       verdict: flagged ? 'flag' : 'allow',
