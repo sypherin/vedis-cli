@@ -33,10 +33,8 @@ async function t(name: string, fn: () => void): Promise<void> {
 // here first were plausible guesses that did not throw at all, and would have made every
 // assertion further down vacuously true.
 //
-// A malformed GLOB was one of those guesses and is NOT a throw. `globMatch` escapes
-// `[ ] ( ) + | { } \` into regex literals before `*` becomes `.*`, so no pattern can make
-// `new RegExp` fail — a broken glob silently mis-matches instead, which is a different bug
-// (tracked separately, not a fail-mode case).
+// A malformed GLOB was one of those guesses and is NOT a throw: only `*` means something in a rule, and
+// every other character stands for itself.
 const CIRCULAR: Record<string, unknown> = { path: '/etc/passwd' };
 CIRCULAR['self'] = CIRCULAR;
 
@@ -164,6 +162,35 @@ async function main() {
     assert.equal(path('https://example.com/docs/*', { url: 'https://example.com/docs/%2e%2e/admin' }), false);
     assert.equal(path('work/*', { path: 'work/../../x' }), false);
     assert.equal(path('C:\\work\\*', { path: 'C:\\work\\..\\Windows\\a' }), false);
+  });
+
+  await t('the path rule reads an address the way address parsers do', () => {
+    // They drop tabs and line ends anywhere, and spaces and control characters at both ends.
+    for (const [rule, root] of [['file:///work/*', 'file:///work/'], ['https://ok.example/pub/*', 'https://ok.example/pub/']]) {
+      for (const way of ['.\t./x', '\t../x', '..\t/x', '%2\te%2e/x', 'a/.\t./.\t./x', '..\\\tx/../..', '.. ', '..  ', '..\x01', '..\t ', '.\n./x', '.\r./x']) {
+        const address = root + way;
+        assert.equal(new URL(address).href.startsWith(root), false, `the test: ${JSON.stringify(address)}`);
+        assert.equal(path(rule, { uri: address }), false, JSON.stringify(address));
+      }
+    }
+    for (const end of ['?', '#', '?a=', '#a/b']) assert.equal(path('file:///work/*', { uri: `file:///work/../etc/shadow${end}/../../../work/x` }), false, end);
+    assert.equal(path('*/pub/*', { uri: 'ht\ttps://ok.example/pub/../admin' }), false);
+    assert.equal(path('*/pub/*', { uri: ' https://ok.example/pub/../admin' }), false);
+    for (const ok of ['a\tb.txt', 'a.txt ', 'a/.\t./b', 'a?b=1#c']) assert.equal(path('file:///work/*', { uri: `file:///work/${ok}` }), true, JSON.stringify(ok));
+  });
+
+  await t('in a plain path a tab and a space are part of the name', () => {
+    for (const p of ['/work/a\tb', '/work/.\t./b', '/work/.. ', '/work/ a ', '/work/\t/a']) assert.equal(path('/work/*', { path: p }), true, JSON.stringify(p));
+    assert.equal(path('/work/*', { path: '/work/.\t./../../etc/shadow' }), false);
+  });
+
+  await t('a star in a rule: what it covers, also with several of them', () => {
+    for (const [rule, p, want] of [['/a/*/c/*', '/a/b/c/d', true], ['/a/*/c/*', '/a/b/d', false], ['*.txt', '/a/b.txt', true], ['*.txt', '/a/b.txt.exe', false], ['/a*a', '/a', false], ['/a*a', '/aa', true],
+      ['/work/*b*b', '/work/ab', false], ['/work/*b*b', '/work/abb', true], ['/work/a', '/work/a', true], ['/work/a', '/work/ab', false], ['/work/*', '/work/a\nb', false], ['/w.rk/*', '/work/a', false], ['**', 'x', true]] as [string, string, boolean][]) {
+      assert.equal(path(rule, { path: p }), want, `${rule} ${JSON.stringify(p)}`);
+    }
+    assert.equal(path('https://a.example/find?q=*', { url: 'https://a.example/find?q=tea' }), true);
+    assert.equal(path('https://a.example/find?q=*', { url: 'https://a.example/fin/../admin?q=tea' }), false);
   });
 
   await t('the path rule lets every path inside through, however it is written', () => {

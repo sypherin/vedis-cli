@@ -55,16 +55,18 @@ const AMOUNT_AFTER = String.raw`\.\d|B\b|\s?(?:[KMGTk]i?B|bytes?|bits?|[mnuµ]s|
 const SSN_LIKE = new RegExp(String.raw`\b(?:(?!\d{9})\d{3}-?\d{2}-?\d{4}|\d{3}\.\d{2}\.\d{4}|(?=\d{9}\b)(?<!${AMOUNT_BEFORE})\d{9}(?!${AMOUNT_AFTER}))\b`, 'gm');
 
 // What program text has where a secret would be: a call, a field, a variable, a type, a place to fill in.
+// Two neighbouring repeats must not match the same character, else a long text takes minutes (test/speed.test.ts).
 const CODE = new RegExp(String.raw`^(?:${[
-  String.raw`[a-z_$][A-Za-z_$]*(?:\.[A-Za-z_$]+)*\((?:[A-Za-z_$][A-Za-z_$.,]*)?\)?`,
+  String.raw`[a-z_$][A-Za-z_$]*(?:\.[A-Za-z_$]+)*\((?:[A-Za-z_$][A-Za-z_$.]*(?:,[A-Za-z_$][A-Za-z_$.]*)*)?\)?`,
   String.raw`(?:process|import|os|this|self|config|cfg|settings|options|opts|props|req|request|res|response|ctx|context|env|params|args|data|session|state)(?:\.[A-Za-z_$]+\d{0,2})+`,
   String.raw`\$\{[A-Za-z_]\w*\}|\$[A-Z][A-Z_]*|<[a-z][\w-]*>`,
   String.raw`undefined|required|optional|Optional|boolean|Promise<\w+>|(?:string|str|bytes|null|undefined|None)(?:\|(?:string|str|bytes|null|undefined|None))+`,
 ].join('|')})[;,)]*$`);
+// People choose passwords, and may choose one that looks like that: after `password` the value always goes.
 const cutSecrets = (text: string) => replaceEach(
   text,
-  /(?:password|passwd|secret|token|api_?key|apikey|auth)\s*[=:]\s*(["']?)(?!\[)([^\s"'\[]{8,})/gi,
-  ([whole, quote, value]) => (!quote && CODE.test(value) ? whole : '[SECRET_REDACTED]'),
+  /(?:(password|passwd)|secret|token|api_?key|apikey|auth)\s*[=:]\s*(["']?)(?!\[)([^\s"'\[]{8,})/gi,
+  ([whole, password, quote, value]) => (!password && !quote && CODE.test(value) ? whole : '[SECRET_REDACTED]'),
 );
 
 // PII detection patterns

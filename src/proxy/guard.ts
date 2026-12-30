@@ -29,6 +29,7 @@ export interface Link {
   eventTag: string; // start of its event ids
   eventSeq: number;
   pending: Map<Id, Pending>;
+  cancelled: Map<Id, Pending>; // cancelled after they were sent: a late answer to one of these is dropped
   turn: Promise<void>; // done when the client's last message has gone on or was refused
   given: Promise<void>; // done when every answer the tool server gave has gone on or was refused
   ended: boolean; // the tool server is gone, and only its last answers are still on their way
@@ -43,14 +44,14 @@ export interface Link {
 
 /** A link with nothing on it yet. */
 export const newLink = (sessionId: string): Omit<Link, 'toClient' | 'toServer'> => ({
-  id: sessionId, eventTag: sessionId.replace(/^sess_/, '').slice(0, 8), eventSeq: 0, pending: new Map(),
+  id: sessionId, eventTag: sessionId.replace(/^sess_/, '').slice(0, 8), eventSeq: 0, pending: new Map(), cancelled: new Map(),
   turn: Promise.resolve(), given: Promise.resolve(), ended: false, asks: [], asking: Promise.resolve(), held: { count: 0, bytes: 0 },
 });
 
 /** The limits of what waits: messages and open requests of one session, bytes of one session, bytes of all sessions. */
 export const MAX_HELD = 1000;
 export const MAX_HELD_BYTES = 32 * 1024 * 1024;
-const MAX_HELD_BYTES_ALL = 2 * MAX_HELD_BYTES;
+export const MAX_HELD_BYTES_ALL = 2 * MAX_HELD_BYTES;
 /** A longer id would be kept, and sent back, for every open request. */
 const MAX_ID = 256;
 
@@ -207,7 +208,7 @@ export class Guard {
         return this.drop('request', 'not a JSON-RPC message');
       }
       if (!isAnswer(m)) {
-        if (m.id !== undefined && link.pending.has(m.id)) {
+        if (m.id !== undefined && (link.pending.has(m.id) || link.cancelled.has(m.id))) {
           this.drop('request', 'its id is still in use', m);
           return link.toClient(errorFor(m.id, -32600, 'Vedis: this id is still in use'));
         }
@@ -246,20 +247,28 @@ export class Guard {
     }
   }
 
-  /** A cancel for something that has not been sent yet: that is dropped, and the tool server hears of neither. */
+  /**
+   * A cancel. Nobody waits for that call any more, so it no longer counts as open. True for one that has not been
+   * sent yet: the tool server hears of neither. One that was sent keeps its id for a while, for its late answer.
+   */
   private withdraw(link: Link, m: JsonRpcRequest): boolean {
     if (m.method !== 'notifications/cancelled' || m.id !== undefined || !isObject(m.params)) return false;
     const id = m.params['requestId'] as Id;
     const open = link.pending.get(id);
-    if (!open || open.sent) return false;
+    if (!open) return false;
     link.pending.delete(id);
+    if (open.sent) {
+      link.cancelled.set(id, { ...open, method: oneLine(open.method), tool: open.tool && oneLine(open.tool), seed: undefined });
+      if (link.cancelled.size > MAX_HELD) link.cancelled.delete(link.cancelled.keys().next().value!);
+    }
     const method = oneLine(open.method);
-    console.error(chalk.yellow(`[vedis] Cancelled before it was sent: ${open.tool ?? method}`));
+    const reason = `cancelled ${open.sent ? 'after' : 'before'} it was sent`;
+    console.error(chalk.yellow(`[vedis] ${reason[0].toUpperCase()}${reason.slice(1)}: ${open.tool ?? method}`));
     this.audit({
       timestamp: new Date().toISOString(), direction: 'request', method, tool: open.tool, blocked: false,
-      threats: [], filtered: [], latencyMs: Date.now() - open.startTime, reason: 'cancelled before it was sent',
+      threats: [], filtered: [], latencyMs: Date.now() - open.startTime, reason,
     });
-    return true;
+    return !open.sent;
   }
 
   /** Tool server → client. `bytes` = how long the message was. */
@@ -270,6 +279,11 @@ export class Guard {
       if (!m) return this.drop('response', Array.isArray(msg) ? 'a batch' : 'not a JSON-RPC message');
       if (isAnswer(m)) {
         const p = link.pending.get(m.id);
+        const late = link.cancelled.get(m.id);
+        if (late) {
+          link.cancelled.delete(m.id);
+          return this.drop('response', 'an answer to a cancelled call', late);
+        }
         if (!p?.sent) return this.drop('response', 'an answer to no open request');
         link.pending.delete(m.id); // one request, one answer
         held = this.hold(link, bytes);

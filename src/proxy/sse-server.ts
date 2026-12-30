@@ -13,7 +13,7 @@ import { Scanner } from '../middleware/scanner.js';
 import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { Forwarder } from './forwarder.js';
-import { errorFor, Guard, MAX_HELD, MAX_HELD_BYTES, newLink, type Link } from './guard.js';
+import { errorFor, Guard, MAX_HELD, MAX_HELD_BYTES, MAX_HELD_BYTES_ALL, newLink, type Link } from './guard.js';
 import { getDashboardHTML } from '../dashboard.js';
 import { getLandingHTML } from '../landing.js';
 
@@ -35,6 +35,9 @@ function fromHere(req: IncomingMessage): boolean {
     && !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'cf-connecting-ip', 'via'].some((h) => h in req.headers);
 }
 
+/** An origin the way browsers send it. */
+const originOf = (text: string): string => text.toLowerCase().replace(/\/$/, '');
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   if (res.headersSent) return;
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -47,6 +50,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
  */
 interface UpstreamHandle {
   send(msg: JsonRpcMessage): void;
+  /** Bytes sent to the tool server that it has not read yet. */
+  unread(): number;
   close(): void;
 }
 
@@ -68,6 +73,7 @@ export class SSEServer {
   private recentLogs: AuditEntry[] = [];
   private statsCounter = { scanned: 0, blocked: 0 };
   private startTime = Date.now();
+  private toUrl = { bytes: 0 }; // what is on its way to an upstream.url, of all sessions
 
   constructor(config: VedisConfig) {
     this.config = config;
@@ -99,6 +105,11 @@ export class SSEServer {
     const most = this.config.server?.maxSessions;
     if (most !== undefined && !(Number.isInteger(most) && most > 0)) {
       console.error(chalk.red('[vedis] server.maxSessions has to be a whole number above 0'));
+      process.exit(1);
+    }
+    const pages: unknown = this.config.server?.allowedOrigins ?? [];
+    if (!Array.isArray(pages) || !pages.every((o) => typeof o === 'string' && /^[a-z][a-z0-9+.-]*:\/\/[^\s/*?#@]+\/?$/i.test(o))) {
+      console.error(chalk.red('[vedis] server.allowedOrigins has to be a list of addresses like "https://app.example", without a path or a *'));
       process.exit(1);
     }
 
@@ -134,24 +145,42 @@ export class SSEServer {
     });
   }
 
-  private handleRequest(req: IncomingMessage, res: ServerResponse): void {
-    // CORS
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
+  /**
+   * Any web page the user has open can send requests to this machine, and with them use the tools. The browser puts
+   * the page's address in Origin; other programs send none. The Host header proves nothing: the page chooses that name.
+   */
+  private welcome(req: IncomingMessage, res: ServerResponse, path: string): boolean {
+    const { origin } = req.headers;
+    if (origin === undefined) return true;
+    const { localAddress = '', localPort } = req.socket;
+    const here = localAddress.replace(/^::ffff:|%.*$/g, '');
+    const own = ['localhost', '127.0.0.1', '[::1]', here.includes(':') ? `[${here}]` : here].map((name) => `http://${name}${localPort === 80 ? '' : `:${localPort}`}`);
+    if (![...own, ...(this.config.server?.allowedOrigins ?? []).map(originOf)].includes(origin)) {
+      console.error(chalk.red(`[vedis] refused a web page (${oneLine(origin)}) at ${oneLine(path)}: only Vedis' own pages and those in server.allowedOrigins may use it`));
+      sendJson(res, 403, { error: 'This web page is not in server.allowedOrigins' });
+      return false;
     }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    return true;
+  }
 
+  private handleRequest(req: IncomingMessage, res: ServerResponse): void {
     let url: URL;
     try {
       url = new URL(req.url ?? '/', 'http://localhost');
     } catch { // "//", for one
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not a valid address' }));
+      return;
+    }
+
+    if (/^\/(?:sse|message|api\/.*)$/.test(url.pathname) && !this.welcome(req, res, url.pathname)) return;
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
       return;
     }
 
@@ -199,7 +228,6 @@ export class SSEServer {
 
     // Dashboard API: recent audit logs
     if (url.pathname === '/api/logs') {
-      res.removeHeader('Access-Control-Allow-Origin'); // not for other web pages either
       if (!fromHere(req)) return sendJson(res, 403, { error: 'The log can only be read on the machine Vedis runs on' });
       const limit = parseInt(url.searchParams.get('limit') ?? '20', 10);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -259,7 +287,10 @@ export class SSEServer {
   private async handleAPIScan(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const body = await this.readBody(req, 102_400); // 100KB max for scan
-      if (body === null) return sendJson(res, 413, { error: 'Request body too large (max 100KB)' });
+      if (body === null) {
+        console.error(chalk.red('[vedis] refused a text over 102400 bytes for /api/scan'));
+        return sendJson(res, 413, { error: 'Request body too large (max 100KB)' });
+      }
       const { text } = JSON.parse(body) as { text: string };
       if (!text) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -323,6 +354,7 @@ export class SSEServer {
         if (child.stdin!.writableLength > MAX_HELD_BYTES) onEnd('the tool server does not read what it is sent', '', child);
         else child.stdin!.write(serializeMessage(msg));
       },
+      unread: () => child.stdin!.writableLength,
       close() {
         child.kill();
         const force = setTimeout(() => child.kill('SIGKILL'), 5000).unref(); // it may not stop when asked
@@ -343,12 +375,17 @@ export class SSEServer {
   ): UpstreamHandle {
     const parsedUrl = new URL(upstreamUrl);
     const doRequest = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest;
+    const allSessions = this.toUrl;
     let sending = 0; // bytes of what is on its way there, and of what is on its way back
     let coming = 0;
-    const open = new Set<ClientRequest>();
+    const open = new Map<ClientRequest, { id: unknown; end: (why: string) => void }>();
 
     return {
       send(msg: JsonRpcMessage) {
+        if ('method' in msg && msg.method === 'notifications/cancelled') { // nobody waits for that answer any more
+          const id = msg.params?.['requestId'];
+          for (const [req, call] of open) if (id !== undefined && call.id === id) { call.end(''); req.destroy(); }
+        }
         const body = JSON.stringify(msg);
         const size = Buffer.byteLength(body);
         // Whatever happens, this ends once: with the answer passed on, or with onFail.
@@ -358,13 +395,16 @@ export class SSEServer {
           if (over) return;
           over = true;
           sending -= size;
+          allSessions.bytes -= size;
           if (req) open.delete(req);
           answer?.();
           if (why) console.error(chalk.red(`[vedis] Upstream URL: ${why}`));
           onFail(msg); // no answer to this request came: its sender hears that
         };
         sending += size;
-        if (open.size >= MAX_HELD || (sending > size && sending > MAX_HELD_BYTES)) return end('too much is on its way there already');
+        allSessions.bytes += size;
+        if (open.size >= MAX_HELD || (sending > size && sending > MAX_HELD_BYTES)
+          || (allSessions.bytes > size && allSessions.bytes > MAX_HELD_BYTES_ALL)) return end('too much is on its way there already');
         const opts = {
           method: 'POST',
           hostname: parsedUrl.hostname,
@@ -403,14 +443,15 @@ export class SSEServer {
           });
         });
 
-        open.add(req);
+        open.set(req, { id: 'method' in msg && 'id' in msg ? msg.id : undefined, end });
         req.on('error', (err) => end(err.message));
 
         req.write(body);
         req.end();
       },
+      unread: () => 0, // `sending` has its own limits
       close() {
-        for (const req of open) req.destroy(); // nobody is left to hear the answer
+        for (const req of open.keys()) req.destroy(); // nobody is left to hear the answer
       },
     };
   }
@@ -456,9 +497,14 @@ export class SSEServer {
           res.destroy(); // what waits for this client is dropped, else it would stay in memory
           return this.endSession(session, 'the client does not read what it is sent');
         }
-        res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
+        const data = Buffer.from(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
+        this.makeRoom(data.length);
+        if (!res.destroyed) res.write(data);
       },
-      toServer: (msg) => session.upstream.send(msg),
+      toServer: (msg) => {
+        this.makeRoom(0);
+        session.upstream.send(msg);
+      },
     };
 
     const onMessage = (msg: JsonRpcMessage, length: number) => { void this.guard.fromServer(session, msg, length); };
@@ -476,6 +522,7 @@ export class SSEServer {
       session.upstream = url
         ? this.createUrlUpstream(url, onMessage, (msg) => {
           const id = isRequest(msg) ? (msg as JsonRpcRequest).id : undefined;
+          if (id !== undefined) session.cancelled.delete(id); // no late answer can come
           if (id === undefined || !session.pending.delete(id)) return;
           console.error(chalk.red(`[vedis] Session ${session.eventTag}: no answer to ${oneLine((msg as JsonRpcRequest).method)}`));
           session.toClient(errorFor(id, -32000, 'Vedis: the tool server gave no answer'));
@@ -491,6 +538,21 @@ export class SSEServer {
   }
 
   /** End one session: its client gets an answer to everything still open, and the others go on. Safe to call twice. */
+  /** One limit for what all sessions together have not read yet, clients and tool servers. The one that is furthest behind goes. */
+  private makeRoom(bytes: number): void {
+    const behind = [...this.sessions.values()]
+      .map((session) => ({ session, client: session.res.writableLength, server: session.upstream?.unread() ?? 0 }))
+      .filter((s) => s.client + s.server > 0)
+      .sort((a, b) => a.client + a.server - b.client - b.server);
+    let all = behind.reduce((sum, s) => sum + s.client + s.server, bytes);
+    while (all > MAX_HELD_BYTES_ALL && behind.length > 0) {
+      const { session, client, server } = behind.pop()!;
+      all -= client + server;
+      session.res.destroy(); // what waits is dropped, else it would stay in memory
+      this.endSession(session, `the ${client >= server ? 'client' : 'tool server'} does not read what it is sent`);
+    }
+  }
+
   private endSession(session: Session, why: string, detail = ''): void {
     if (!this.sessions.delete(session.id)) return;
     console.error(chalk.yellow(`[vedis] Session ${session.id.slice(0, 8)} ended: ${why}${detail && ` (${detail})`}`));

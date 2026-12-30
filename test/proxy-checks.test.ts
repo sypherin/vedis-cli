@@ -457,6 +457,20 @@ for (const [says, port, args, env] of [
     assert.match(said, new RegExp(`:${port}\\b`));
   });
 }
+await t('serve: allowed origins that cannot work are refused at the start', async () => {
+  const wrong = ['"https://app.example"', '["*"]', '["app.example"]', '["https://app.example/page"]', '["https://*.example"]', '[7]'];
+  await Promise.all(wrong.map(async (list, i) => {
+    const cfg = join(dir, `origins${i}.yaml`);
+    writeFileSync(cfg, `upstream: { command: node }\naudit: { enabled: false }\nserver: { port: ${18440 + i}, allowedOrigins: ${list} }\n`);
+    const child = spawn(process.execPath, ['--import', 'tsx', join(ROOT, 'src', 'cli.ts'), 'serve', '-c', cfg], { cwd: ROOT });
+    let said = '';
+    child.stderr.on('data', (c) => { said += c; });
+    const code = await Promise.race([new Promise((r) => child.on('exit', r)), sleep(20_000)]);
+    child.kill('SIGKILL');
+    assert.equal(code, 1, list);
+    assert.match(said, /server\.allowedOrigins has to be a list/);
+  }));
+});
 await t('serve: a port that is no number is refused', async () => {
   const child = spawn(process.execPath, ['--import', 'tsx', join(ROOT, 'src', 'cli.ts'), 'serve', '-p', 'abc'], { cwd: ROOT });
   let said = '';

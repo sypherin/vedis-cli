@@ -189,6 +189,11 @@ export interface ServerConfig {
   host?: string;
   /** How many sessions `serve` keeps open at once (default 20). Each one runs its own tool server. */
   maxSessions?: number;
+  /**
+   * Web pages that may use /sse, /message and /api, for example "https://app.example". Vedis' own pages always may, and
+   * so may programs that are not web pages: they send no Origin.
+   */
+  allowedOrigins?: string[];
 }
 
 // Middleware types

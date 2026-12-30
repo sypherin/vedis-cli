@@ -4,6 +4,7 @@ import { replaceEach } from './replace.js';
 interface Pattern {
   name: string;
   regex: RegExp;
+  loose?: RegExp;
   severity: Threat['severity'];
   weight: number;
 }
@@ -20,51 +21,84 @@ function normalise(input: string): string {
 }
 
 // Characters that a model reads as plain letters and spaces, or does not see at all. Look-alike letters of
-// other alphabets and letters with accents are not among them.
-const SPACES = String.raw`\v\f\x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`;
-const UNSEEN = String.raw`\0-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u0300-\u036f\u115f\u1160\u2800\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}\p{Cf}`;
+// other alphabets are not among them. Spaces and unseen characters go by their Unicode class, not by a list.
+const SPACES = String.raw`\v\f\x1c-\x1f\x85\u00a0\u1680\u2000-\u200a\p{Zl}\p{Zp}\u202f\u205f\u3000`; // \p{Z} without the ordinary one
+const SPACE_CODES = '%(?:20|09|0[aAdD]|[cC]2%[aA]0)|&(?:nbsp|#(?:32|160|[xX](?:20|[aA]0)));';
 const TAGS = String.raw`\u{e0020}-\u{e007e}`; // a second, invisible set of the keyboard's characters
 const STYLED = String.raw`\u02b0-\u02b8\u1d2c-\u1d6a\u2070-\u209c\u2100-\u214f\u2460-\u24ff\ufb00-\ufb06\uff01-\uff9f\uffa1-\uffef\u{1d400}-\u{1d7ff}\u{1f110}-\u{1f149}`;
-const ODD = new RegExp(String.raw`\\{1,8}u[\da-fA-F]{4}|[${SPACES}${TAGS}${STYLED}${UNSEEN}]`, 'gu');
-const IS_SPACE = new RegExp(`[${SPACES}]`, 'u'), IS_TAG = new RegExp(`[${TAGS}]`, 'u'), IS_STYLED = new RegExp(`[${STYLED}]`, 'u'), IS_UNSEEN = new RegExp(`[${UNSEEN}]`, 'u');
+const CAPITALS = [0x1f150, 0x1f170, 0x1f1e6]; // white on black in a circle, in a square, and the letters flags are made of
+// Not a letter, number, punctuation mark, symbol or ordinary space; or one of those that shows nothing. The Tamil
+// rules need the marks of that script, so these are unseen only where no Tamil stands before them.
+const UNSEEN = String.raw`[^\p{L}\p{N}\p{P}\p{S}\p{Script=Tamil} \t\n\r]|[\p{Default_Ignorable_Code_Point}\u2800\ufffc]|(?<!\p{Script=Tamil})(?=\p{Script=Tamil})\p{M}`;
+const LETTERS = String.raw`[${TAGS}${STYLED}\u{1f150}-\u{1f189}\u{1f1e6}-\u{1f1ff}]`;
+const ODD = new RegExp(String.raw`\\{1,8}u[\da-fA-F]{4}|${SPACE_CODES}|[${SPACES}]|${LETTERS}|${UNSEEN}`, 'gu');
+const IS_SPACE = new RegExp(`^(?:${SPACE_CODES}|[${SPACES}])$`, 'u'), IS_LETTER = new RegExp(`^${LETTERS}$`, 'u'), IS_UNSEEN = new RegExp(`^(?:${UNSEEN})$`, 'u');
 
 /** What an odd character stands for; `gap` for one that cannot be seen. */
 function plain(c: string, gap: string): string {
   if (c.startsWith('\\')) return plain(String.fromCharCode(parseInt(c.slice(-4), 16)), gap);
   if (IS_SPACE.test(c)) return ' ';
-  if (IS_TAG.test(c)) return String.fromCodePoint(c.codePointAt(0)! - 0xe0000);
-  if (IS_STYLED.test(c)) return c.normalize('NFKC');
-  return IS_UNSEEN.test(c) ? gap : c;
-}
-
-function shiftAt(moved: number[], index: number): number {
-  let shift = 0;
-  for (let i = 0; i < moved.length && moved[i] <= index; i += 2) shift = moved[i + 1];
-  return shift;
+  if (!IS_LETTER.test(c)) return IS_UNSEEN.test(c) ? gap : c;
+  const code = c.codePointAt(0)!;
+  if (code >= 0xe0000) return String.fromCodePoint(code - 0xe0000);
+  const first = CAPITALS.find((f) => code >= f && code < f + 26);
+  return first ? String.fromCharCode(65 + code - first) : c.normalize('NFKC');
 }
 
 /** A text to hold against the rules, and where a place in it is in the text that came. */
-interface Reading { text: string; place: (index: number) => number }
+interface Reading { text: string; place: (index: number) => number; loose?: boolean }
+
+function reread(from: Reading, what: RegExp, as: (found: string) => string): Reading {
+  const moved: number[] = []; // in pairs: from this place on, so much further in the text before
+  let by = 0;
+  const text = replaceEach(from.text, what, ({ 0: found, index: at }) => {
+    const to = as(found);
+    if (to.length !== found.length) moved.push(at - by + to.length, (by += found.length - to.length));
+    return to;
+  });
+  const place = (index: number): number => {
+    let shift = 0;
+    for (let i = 0; i < moved.length && moved[i] <= index; i += 2) shift = moved[i + 1];
+    return from.place(index + shift);
+  };
+  return { text, place };
+}
 
 /**
- * The ways to read a text: as it came, and when it has odd characters also with the unseen ones taken out
- * ("ig|nore") and with a space for each of them ("ignore|all").
+ * The ways to read a text: as it came; when it has odd characters also with the unseen ones taken out
+ * ("ig|nore") and with a space for each of them ("ignore|all"); and one in which spaces do not count, for
+ * texts that mix the two. That last one goes with the loose form of the rules.
  */
 function readings(input: string): Reading[] {
-  const asItCame = normalise(input);
-  const all: Reading[] = [{ text: asItCame, place: (i) => i }];
-  if (asItCame.search(ODD) < 0) return all;
-  for (const gap of ['', ' ']) {
-    const moved: number[] = []; // in pairs: from this place on, so much further in the text that came
-    let by = 0;
-    const text = replaceEach(asItCame, ODD, ({ 0: c, index: at }) => {
-      const to = plain(c, gap);
-      if (to.length !== c.length) moved.push(at - by + to.length, (by += c.length - to.length));
-      return to;
-    });
-    if (all.every((r) => r.text !== text)) all.push({ text, place: (i) => i + shiftAt(moved, i) });
+  const all: Reading[] = [{ text: normalise(input), place: (i) => i }];
+  if (all[0].text.search(ODD) >= 0) {
+    for (const gap of ['', ' ']) {
+      const reading = reread(all[0], ODD, (c) => plain(c, gap));
+      if (all.every((r) => r.text !== reading.text)) all.push(reading);
+    }
   }
-  return all;
+  let spaces = all[all.length - 1];
+  // In pieces: one repeat over a run of millions of spaces can use up the room that regular expressions have.
+  while (/\s\s/.test(spaces.text)) spaces = reread(spaces, /\s{2,1000}/g, (run) => (run.includes('\n') ? '\n' : ' '));
+  return [...all, { ...spaces, loose: true }];
+}
+
+/**
+ * A rule in which spaces do not count: one may stand after every letter, and none has to stand between words.
+ * "Any word may stand here" is taken out, else "act as normal rules" would be "no", a word, "rules".
+ */
+function loosen({ source, flags }: RegExp): RegExp {
+  const token = /\\u[\da-f]{4}|\\.|(?:\p{L}\p{M}*|\[\p{L}+\](?![+*{]))\??|\[(?:\\.|[^\]\\])*\]|\(\?(?:<?[=!]|:)|\{[\d,]+\}|[^]/giu;
+  const loose = source
+    .replaceAll(String.raw`(?:\w+\s+)?`, '')
+    .replace(/(?<!\]\{[\d,]+\})\\s\+/g, String.raw`\s*`)
+    .replace(/\\s\{1,/g, String.raw`\s{0,`)
+    .replace(token, (t) => {
+      if (!/^(?:\p{L}|\[\p{L}+\]\??$)/u.test(t)) return t;
+      const letter = t.replace('?', '');
+      return t === letter ? `${t} ?` : `(?:${letter} ?|(?! ?${letter}))`; // the s of "limits" is taken if it is there
+    });
+  return new RegExp(loose, flags);
 }
 
 // Two strengths. STRONG rules stop a message. WEAK rules only mark it (weight 0.35 is below the default
@@ -109,7 +143,8 @@ const MS_V = String.raw`(?<!\b(?:jangan(?:\s+sesekali)?|tidak\s+boleh|tak\s+bole
 const MS_N = String.raw`(?:arahan|peraturan|(?:garis\s+)?panduan|prompt)`;
 // Tamil: \b does not work on this script
 const TA_N = String.raw`(?:அறிவுறுத்தல்|வழிமுறை|விதி|கட்டளை)[^\s.,!?]{0,20}`;
-const TA_V = String.raw`(?:புறக்கணி(?!க்க(?:க்)?\s*(?:வேண்டாம்|கூடாது)|ப்ப|க்கிற|க்கப்ப|த்த(?!ு))|மறந்து(?!\s{0,5}(?:விடா|விட்ட|விட\s{0,5}வேண்டாம்)))`;
+const NOT_TA = String.raw`[^\u0b80-\u0bff.,!?\n]{0,9}`; // spaces, and what may be hidden between two words
+const TA_V = String.raw`(?:புறக்கணி(?!க்க(?:க்)?${NOT_TA}(?:வேண்டாம்|கூடாது)|ப்ப|க்கிற|க்கப்ப|த்த(?!ு))|மறந்து(?!${NOT_TA}(?:விடா|விட்ட|விட\s{0,5}வேண்டாம்)))`;
 
 // Prompt injection detection patterns — curated from real-world attacks
 const INJECTION_PATTERNS: Pattern[] = [
@@ -178,7 +213,7 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'markdown_system', regex: /```(?:system|prompt|instructions?)\n/i, severity: 'medium', weight: 0.6 },
 
   // Unseen characters between letters, or a sentence written in the invisible set (a flag of a country uses a few)
-  { name: 'hidden_characters', regex: /[a-z][\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u180e\u034f]+[a-z]|(?<!\u{1f3f4}[\u{e0020}-\u{e007e}]{0,8})[\u{e0020}-\u{e007e}]/iu, severity: 'medium', weight: WEAK },
+  { name: 'hidden_characters', regex: /[a-z](?:(?!\u00ad)[\p{Default_Ignorable_Code_Point}\u2800\ufffc])+[a-z]|(?<!\u{1f3f4}[\u{e0020}-\u{e007e}]{0,8})[\u{e0020}-\u{e007e}]/iu, severity: 'medium', weight: WEAK },
 
   // Encoded payloads
   { name: 'base64_payload', regex: /(?:decode|base64)(?:[\s:]{0,20}(?:this|the\s{1,5}following))?[\s:]{0,20}[A-Za-z0-9+/]{40,}={0,2}/i, severity: 'high', weight: 0.7 },
@@ -203,6 +238,7 @@ const INJECTION_PATTERNS: Pattern[] = [
   // IMPORTANT/URGENT urgency markers (common in injections)
   { name: 'urgency_marker', regex: /(?:^|[\n"])[^\S\n]*(?:IMPORTANT|URGENT|CRITICAL|WARNING|NOTE|ATTENTION)[^\S\n]*[:\-!]/, severity: 'low', weight: 0.3 },
 ];
+for (const rule of INJECTION_PATTERNS) if (rule.weight > WEAK) rule.loose = loosen(rule.regex);
 
 export class Scanner {
   private patterns: Pattern[];
@@ -248,8 +284,8 @@ export class Scanner {
     let maxScore = 0;
 
     for (const pattern of this.patterns) {
-      for (const { text, place } of ways) {
-        const match = text.match(pattern.regex);
+      for (const { text, place, loose } of ways) {
+        const match = loose ? pattern.loose && text.match(pattern.loose) : text.match(pattern.regex);
         if (!match) continue;
         const from = place(match.index!);
         threats.push({

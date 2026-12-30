@@ -25,8 +25,7 @@ export class PolicyEngine {
   /**
    * §7(b). A rule the engine cannot evaluate is a security decision that never happened, so it
    * has to resolve to allow or deny deliberately instead of escaping as an exception — which is
-   * what it used to do, taking the tool call with it. Concrete throw sources: a malformed glob
-   * in a deny/allow pattern or `path_must_match` (SyntaxError from `new RegExp`), a circular
+   * what it used to do, taking the tool call with it. Concrete throw sources: a circular
    * `args` (`JSON.stringify` in `max_length`), a non-object `deny_values` (`Object.entries`).
    *
    * 'open' preserves the historical behaviour; 'closed' denies, for deny-by-default installs.
@@ -89,26 +88,47 @@ export class PolicyEngine {
   }
 }
 
+/** `*` stands for any text without a line end. No regular expression: with two stars that takes minutes on a long text. */
 function globMatch(pattern: string, value: string): boolean {
-  const regex = new RegExp(
-    '^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$'
-  );
-  return regex.test(value);
+  const [first, ...rest] = pattern.split('*');
+  const last = rest.pop();
+  if (last === undefined) return value === pattern;
+  if (/[\n\r\u2028\u2029]/.test(value) || !value.startsWith(first) || !value.endsWith(last)) return false;
+  let at = first.length;
+  for (const part of rest) {
+    const found = value.indexOf(part, at);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return at <= value.length - last.length;
+}
+
+/** An address the way address parsers read it: without tabs and line ends, and without spaces and control characters around it. */
+function asAddress(text: string): string {
+  let from = 0, to = text.length;
+  while (from < to && text.charCodeAt(from) <= 32) from++;
+  while (to > from && text.charCodeAt(to - 1) <= 32) to--;
+  return text.slice(from, to).replace(/[\t\r\n]/g, '');
 }
 
 /**
  * The place a path or address leads to: `..`, `.`, doubled and back slashes worked out, also when they are
- * written as %2e, %2f and %5c (or that once more encoded). The query of a web address is left as it is.
+ * written as %2e, %2f and %5c (or that once more encoded). The query of an address is left as it is. After file:
+ * some programs take ? and # for part of the name and some do not, so `fileQuery` says which.
  */
-function placeOf(path: string): string {
-  const scheme = /^[a-z][a-z0-9+.-]+:(?:\/\/[^/\\?#]*)?/i.exec(path)?.[0] ?? '';
-  const place = path.slice(scheme.length);
-  const cut = scheme && !/^file:/i.test(scheme) ? place.search(/[?#]/) : -1;
+function placeOf(path: string, fileQuery: boolean): string {
+  const address = asAddress(path);
+  const scheme = /^[a-z][a-z0-9+.-]+:(?:\/\/[^/\\?#]*)?/i.exec(address)?.[0] ?? '';
+  const place = scheme ? address.slice(scheme.length) : path; // in a plain path a tab is part of the name
+  const cut = scheme && (fileQuery || !/^file:/i.test(scheme)) ? place.search(/[?#]/) : -1;
   const main = (cut < 0 ? place : place.slice(0, cut))
     .replace(/%(?:25)*(2e|2f|5c)/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/\\/g, '/');
   return scheme + (main && posix.normalize(main)) + (cut < 0 ? '' : place.slice(cut));
 }
+
+const pathMatch = (rule: string, path: string): boolean =>
+  globMatch(rule, path) && [true, false].every((fileQuery) => globMatch(placeOf(rule, fileQuery), placeOf(path, fileQuery)));
 
 function checkConstraint(
   toolName: string,
@@ -121,7 +141,7 @@ function checkConstraint(
     for (const key of pathArgs) {
       const val = args[key];
       const rulePath = rule['path_must_match'];
-      if (typeof val === 'string' && !(globMatch(rulePath, val) && globMatch(placeOf(rulePath), placeOf(val)))) {
+      if (typeof val === 'string' && !pathMatch(rulePath, val)) {
         return {
           allowed: false,
           reason: `Tool "${toolName}" path "${val}" doesn't match constraint "${rule['path_must_match']}"`,

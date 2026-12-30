@@ -64,6 +64,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     broken: () => answer({ result: text(`${[...m.params.arguments.q].filter((c) => c !== '\u6f22').length} broken`) }),
     late999: () => setTimeout(() => { answer({ id: 999, result: text('EARLY') }); ok(); }, 300),
     silent: () => {},
+    lateKey: () => setTimeout(() => answer({ result: text('LATE AKIAABCDEFGHIJKLMNOP') }), 400),
     echo: () => answer({ result: text(m.params.arguments.q) }),
     // 40 MB and never the end of a line.
     repeat: () => answer({ result: text(m.params.arguments.q.repeat(m.params.arguments.n)) }),

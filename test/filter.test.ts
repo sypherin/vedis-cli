@@ -99,17 +99,17 @@ token = get_token(user)
 token = os.getenv("API_TOKEN")
 token: process.env.API_TOKEN,
 apiKey: config.auth.apiKey,
-password = self.settings.password
+token = self.settings.password
 token: this.session.token;
 token: Optional[str] = None
 token: Promise<string>;
-password: undefined,
-password: required
-password=\${DB_PASSWORD}
-password=$DB_PASSWORD
+token: undefined,
+token: required
+token=\${DB_PASSWORD}
+token=$DB_PASSWORD
 token: <your-token>
 token: string | null
-password: string|undefined;
+token: string|undefined;
 100\n200\n3000
 550e8400-e29b-41d4-a716-446655440000
 order 1234-567-89012
@@ -166,6 +166,17 @@ token=abcdefgh12345678;|abcdefgh
 token: MTk4NjIyNDgz.Cl2FMQ.ZnCjm1XVW7vRze4b7Cq4se7kKWs|Cl2FMQ
 token=data.9f8a7b6c5d4e.3f2a1b|9f8a7b6c
 password=$ecretPass1|ecretPass
+password=letmein(now)|letmein
+password: letmein()|letmein
+passwd=letmein()|letmein
+db_password=letmein(now)|letmein
+PASSWORD=$ABCDEFGH|ABCDEFGH
+passwd = $ABCDEFGH;|ABCDEFGH
+password=<hunter-two>|hunter
+password=data.hunterhunter|hunterhunter
+password: config.SuperSecretValue|SuperSecret
+password: undefined,|undefined
+password=\${DB_PASSWORD}|DB_PASSWORD
 secret: correcthorse|correcthorse
 api_key: 9f8a7b6c5d4e3f2a1b|9f8a7b6c
 apikey=K9(x)zzzzzzz|zzzz
