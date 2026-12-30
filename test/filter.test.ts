@@ -208,11 +208,17 @@ t('files written as text: 400 of them arrive as they are, a key and what stands 
 });
 t('20 MB in one line: a picture and a long run of letters arrive as they are, a key after them is still hidden', () => {
   const long = 'b'.repeat(20 * 1024 * 1024);
-  for (const text of [long, `data:image/png;base64,${long}`, `${'b'.repeat(76)}\n`.repeat(270_000)]) {
+  for (const text of [long, `data:image/png;base64,${long}+6591234567/${long.slice(0, 5000)}`, `${'b'.repeat(76)}\n`.repeat(270_000)]) {
     assert.equal(cut(text) === text, true);
     const out = cut(`${text}\n key AKIAIOSFODNN7EXAMPL2 +6591234567 `);
     assert.equal(out.length < text.length + 60 && /AWS_KEY_REDACTED/.test(out) && /PHONE_REDACTED/.test(out), true);
   }
+});
+t('two long lines are no file yet; 5000 numbers in one text are all hidden, and what is between them stays', () => {
+  const line = `${'b'.repeat(76)}\n`;
+  assert.equal(cut(`${line}${line}+6591234567`), `${line}${line}[PHONE_REDACTED]`);
+  const list = (what: string) => Array.from({ length: 5000 }, (_, i) => `row ${i}: ${what};`).join('\n');
+  assert.equal(cut(list('+6591234567')) === list('[PHONE_REDACTED]'), true);
 });
 t('a list of numbers is not a file', () => {
   const list = Array.from({ length: 200 }, (_, i) => `+65912${String(34567 + i)}`).join('\n');

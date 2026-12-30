@@ -101,14 +101,11 @@ const NOT_TEXT = new Set(['type', 'mimeType', 'uri']);
 // The bytes of a file written as text: a data: address, or three lines or more of base64. Digits in there are no
 // phone number. A key is still looked for.
 const FILE_START = /data:[\w.+/-]{0,100}(?:;[\w.=+-]{1,100}){0,5};base64,(?=[A-Za-z0-9+/]{16})|(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{60})/g;
-const BYTES = /[A-Za-z0-9+/]{1,4096}/y; // in pieces: one match over many MB overflows the stack of the regex engine
+const BYTES = /[A-Za-z0-9+/]+/y; // line by line: one regex for the whole file overflows its stack from 8 MB on
 const LINE_END = /\r?\n|(?:\\r)?\\n/y;
 const after = (part: RegExp, text: string, at: number): number => {
   part.lastIndex = at;
   return part.test(text) ? part.lastIndex : at;
-};
-const afterBytes = (text: string, at: number): number => {
-  for (let end = at; ; at = end) if ((end = after(BYTES, text, at)) === at) return at;
 };
 
 /** The text in parts, together the whole text again: every second one is the bytes of a file. */
@@ -117,12 +114,12 @@ function splitFiles(text: string): string[] {
   let done = 0;
   const start = new RegExp(FILE_START);
   for (let m = start.exec(text); m; m = start.exec(text)) {
-    let line = m.index + m[0].length, end = afterBytes(text, line), lines = 0;
+    let line = m.index + m[0].length, end = after(BYTES, text, line), lines = 0;
     if (!m[0]) {
       for (let next = after(LINE_END, text, end); end - line >= 60 && next > end; next = after(LINE_END, text, end)) {
         lines++;
         line = next;
-        end = afterBytes(text, line);
+        end = after(BYTES, text, line);
       }
     }
     if (!m[0] && lines < 3) {
