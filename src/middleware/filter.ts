@@ -95,9 +95,44 @@ const SECRET_PATTERNS: FilterPattern[] = [
 /** In a content block: addresses and type names. A cut inside them would break the block. */
 const NOT_TEXT = new Set(['type', 'mimeType', 'uri']);
 
-// The bytes of a file written as text: a data: address, or lines of base64. Digits in there are no phone number.
-// A key is still looked for.
-const FILE_BYTES = /(data:[\w.+/-]{0,100}(?:;[\w.=+-]{1,100}){0,5};base64,[A-Za-z0-9+/]{16,}={0,2}|(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{60,}(?:\r?\n|(?:\\r)?\\n)){3,}[A-Za-z0-9+/]*={0,2})/;
+// The bytes of a file written as text: a data: address, or three lines or more of base64. Digits in there are no
+// phone number. A key is still looked for.
+const FILE_START = /data:[\w.+/-]{0,100}(?:;[\w.=+-]{1,100}){0,5};base64,(?=[A-Za-z0-9+/]{16})|(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]{60})/g;
+const BYTES = /[A-Za-z0-9+/]{1,4096}/y; // in pieces: one match over many MB overflows the stack of the regex engine
+const LINE_END = /\r?\n|(?:\\r)?\\n/y;
+const after = (part: RegExp, text: string, at: number): number => {
+  part.lastIndex = at;
+  return part.test(text) ? part.lastIndex : at;
+};
+const afterBytes = (text: string, at: number): number => {
+  for (let end = at; ; at = end) if ((end = after(BYTES, text, at)) === at) return at;
+};
+
+/** The text in parts, together the whole text again: every second one is the bytes of a file. */
+function splitFiles(text: string): string[] {
+  const parts: string[] = [];
+  let done = 0;
+  const start = new RegExp(FILE_START);
+  for (let m = start.exec(text); m; m = start.exec(text)) {
+    let line = m.index + m[0].length, end = afterBytes(text, line), lines = 0;
+    if (!m[0]) {
+      for (let next = after(LINE_END, text, end); end - line >= 60 && next > end; next = after(LINE_END, text, end)) {
+        lines++;
+        line = next;
+        end = afterBytes(text, line);
+      }
+    }
+    if (!m[0] && lines < 3) {
+      start.lastIndex = m.index + 1;
+      continue;
+    }
+    end = after(/={1,2}/y, text, end);
+    parts.push(text.slice(done, m.index), text.slice(m.index, end));
+    start.lastIndex = done = end;
+  }
+  parts.push(text.slice(done));
+  return parts;
+}
 
 // Which patterns a text is not held against, for what only looks like private data.
 const NONE = new Set<FilterPattern>();
@@ -143,7 +178,7 @@ export class OutputFilter {
       if (skip.has(pattern)) continue;
       const inFile = PII.has(pattern) ? (bytes: string) => bytes : pattern.inFile;
       const cut = inFile
-        ? result.split(FILE_BYTES).map((part, i) => (i % 2 ? inFile(part) : pattern.cut(part))).join('') // every second part is a file
+        ? splitFiles(result).map((part, i) => (i % 2 ? inFile(part) : pattern.cut(part))).join('') // every second part is a file
         : pattern.cut(result);
       if (cut !== result) filtered.push(pattern.name);
       result = cut;
