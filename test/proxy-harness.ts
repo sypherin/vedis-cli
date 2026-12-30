@@ -102,7 +102,11 @@ ${more}
     child.stdout!.on('data', lines((l) => out.push(JSON.parse(l))));
     await until(() => /Scanner:|could not be started/.test(log) || !p.alive(), 'the proxy to start');
   } else {
-    await until(() => /listening/.test(log), 'the proxy to start');
+    // A start takes 0.2 s. Once, on a busy machine, two waited 8 s in vain and nothing told why: now the proxy's own words are in the error, and a slow start is named.
+    const from = Date.now();
+    await until(() => /listening/.test(log) || closed, 'the proxy to start', 30_000).catch((e) => { throw new Error(`${e.message}; it said: ${log.slice(-400)}`); });
+    if (Date.now() - from > 5000) console.log(`  slow start: ${Date.now() - from} ms`);
+    if (!/listening/.test(log)) throw new Error(`the proxy ended before it listened; it said: ${log.slice(-400)}`);
     if (connected) Object.assign(p, await connect(port));
   }
   return p;
