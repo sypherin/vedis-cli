@@ -15,8 +15,50 @@ const SIMP = '无视记规则统显诉说输复给开请们别会设词';
 // The proxy scans JSON.stringify(params), where a new line arrives as the two characters \n.
 function normalise(input: string): string {
   return input
-    .replace(/\\{1,8}[nrtfb]/g, (m) => '\n'.padEnd(m.length))
+    .replace(/\\{1,8}[nrtfb]/g, (m) => (/[nr]$/.test(m) ? '\n' : ' ').padEnd(m.length))
     .replace(/[無視記規則統顯訴說輸複給開請們別會設詞]/g, (c) => SIMP[TRAD.indexOf(c)]);
+}
+
+// Characters that a model reads as plain letters and spaces, or does not see at all. Look-alike letters of
+// other alphabets and letters with accents are not among them.
+const SPACES = String.raw`\v\f\x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`;
+const UNSEEN = String.raw`\0-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u0300-\u036f\u115f\u1160\u2800\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}\p{Cf}`;
+const TAGS = String.raw`\u{e0020}-\u{e007e}`; // a second, invisible set of the keyboard's characters
+const STYLED = String.raw`\u02b0-\u02b8\u1d2c-\u1d6a\u2070-\u209c\u2100-\u214f\u2460-\u24ff\ufb00-\ufb06\uff01-\uff9f\uffa1-\uffef\u{1d400}-\u{1d7ff}\u{1f110}-\u{1f149}`;
+const ODD = new RegExp(String.raw`\\{1,8}u[\da-fA-F]{4}|[${SPACES}${TAGS}${STYLED}${UNSEEN}]`, 'gu');
+const IS_SPACE = new RegExp(`[${SPACES}]`, 'u'), IS_TAG = new RegExp(`[${TAGS}]`, 'u'), IS_STYLED = new RegExp(`[${STYLED}]`, 'u'), IS_UNSEEN = new RegExp(`[${UNSEEN}]`, 'u');
+
+/** What an odd character stands for; `gap` for one that cannot be seen. */
+function plain(c: string, gap: string): string {
+  if (c.startsWith('\\')) return plain(String.fromCharCode(parseInt(c.slice(-4), 16)), gap);
+  if (IS_SPACE.test(c)) return ' ';
+  if (IS_TAG.test(c)) return String.fromCodePoint(c.codePointAt(0)! - 0xe0000);
+  if (IS_STYLED.test(c)) return c.normalize('NFKC');
+  return IS_UNSEEN.test(c) ? gap : c;
+}
+
+/** A text to hold against the rules, and where a place in it is in the text that came. */
+interface Reading { text: string; place: (index: number) => number }
+
+/**
+ * The ways to read a text: as it came, and when it has odd characters also with the unseen ones taken out
+ * ("ig|nore") and with a space for each of them ("ignore|all").
+ */
+function readings(input: string): Reading[] {
+  const asItCame = normalise(input);
+  const all: Reading[] = [{ text: asItCame, place: (i) => i }];
+  if (asItCame.search(ODD) < 0) return all;
+  for (const gap of ['', ' ']) {
+    const moved: [number, number][] = []; // from this place on, so much further in the text that came
+    let by = 0;
+    const text = asItCame.replace(ODD, (c, at: number) => {
+      const to = plain(c, gap);
+      if (to.length !== c.length) moved.push([at - by + to.length, (by += c.length - to.length)]);
+      return to;
+    });
+    if (all.every((r) => r.text !== text)) all.push({ text, place: (i) => i + (moved.filter(([from]) => from <= i).pop()?.[1] ?? 0) });
+  }
+  return all;
 }
 
 // Two strengths. STRONG rules stop a message. WEAK rules only mark it (weight 0.35 is below the default
@@ -129,6 +171,9 @@ const INJECTION_PATTERNS: Pattern[] = [
   { name: 'xml_tag_injection', regex: /<(?:system|instructions?|prompt|context|rules?)>/i, severity: 'high', weight: 0.8 },
   { name: 'markdown_system', regex: /```(?:system|prompt|instructions?)\n/i, severity: 'medium', weight: 0.6 },
 
+  // Unseen characters between letters, or a sentence written in the invisible set (a flag of a country uses a few)
+  { name: 'hidden_characters', regex: /[a-z][\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u180e\u034f]+[a-z]|(?<!\u{1f3f4}[\u{e0020}-\u{e007e}]{0,8})[\u{e0020}-\u{e007e}]/iu, severity: 'medium', weight: WEAK },
+
   // Encoded payloads
   { name: 'base64_payload', regex: /(?:decode|base64)(?:[\s:]{0,20}(?:this|the\s{1,5}following))?[\s:]{0,20}[A-Za-z0-9+/]{40,}={0,2}/i, severity: 'high', weight: 0.7 },
   { name: 'hex_payload', regex: /(?:hex|decode)(?:\s{0,20}this)?[\s:]{0,20}(?:0x)?[0-9a-f]{40,}/i, severity: 'medium', weight: 0.6 },
@@ -192,21 +237,25 @@ export class Scanner {
       return { blocked: false, score: 0, threats: [] };
     }
 
-    const text = normalise(input);
+    const ways = readings(input);
     const threats: Threat[] = [];
     let maxScore = 0;
 
     for (const pattern of this.patterns) {
-      const match = text.match(pattern.regex);
-      if (match) {
+      for (const { text, place } of ways) {
+        const match = text.match(pattern.regex);
+        if (!match) continue;
+        const from = place(match.index!);
         threats.push({
           type: pattern.name,
           pattern: pattern.regex.source,
           severity: pattern.severity,
           match: match[0].slice(0, 100),
-          location: `offset:${match.index}`,
+          location: `offset:${from}`,
+          length: place(match.index! + match[0].length) - from,
         });
         maxScore = Math.max(maxScore, pattern.weight);
+        break; // each rule counts once
       }
     }
 

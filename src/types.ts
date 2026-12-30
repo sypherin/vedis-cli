@@ -202,6 +202,7 @@ export interface Threat {
   severity: 'low' | 'medium' | 'high' | 'critical';
   match: string;
   location: string;
+  length: number;
 }
 
 export interface AuditEntry {
