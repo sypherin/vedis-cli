@@ -64,6 +64,7 @@ export class SSEServer {
   private forwarder: Forwarder | null;
   private config: VedisConfig;
   private sessions = new Map<string, Session>();
+  private children = 0; // tool servers that run, also those of sessions that have ended
   private recentLogs: AuditEntry[] = [];
   private statsCounter = { scanned: 0, blocked: 0 };
   private startTime = Date.now();
@@ -302,6 +303,10 @@ export class SSEServer {
       env: { ...process.env, ...env },
     });
     child.on('error', (err) => onEnd('the tool server could not be started', err.message));
+    if (child.pid !== undefined) {
+      this.children++;
+      child.once('exit', () => { this.children--; });
+    }
 
     if (!child.stdin || !child.stdout) throw new Error('no connection to its input and output');
     child.stdin.on('error', (err) => onEnd('the tool server stopped reading', err.message, child));
@@ -320,6 +325,8 @@ export class SSEServer {
       },
       close() {
         child.kill();
+        const force = setTimeout(() => child.kill('SIGKILL'), 5000).unref(); // it may not stop when asked
+        child.once('exit', () => clearTimeout(force));
       },
     };
   }
@@ -419,7 +426,8 @@ export class SSEServer {
     }
 
     const most = this.config.server?.maxSessions ?? MAX_SESSIONS;
-    if (this.sessions.size >= most) {
+    // Tool servers that are still stopping get as much room again, then they count too.
+    if (this.sessions.size >= most || this.children >= 2 * most) {
       console.error(chalk.red(`[vedis] Refused a session: ${most} are open already (server.maxSessions)`));
       return sendJson(res, 503, { error: `Vedis: ${most} sessions are open already, try again later` });
     }
