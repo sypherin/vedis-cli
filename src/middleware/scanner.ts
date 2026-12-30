@@ -328,8 +328,10 @@ function twoParts(text: string, first: RegExp, second: RegExp, after: boolean, s
     return split ? gap <= NEXT && TYPICAL_SECRET.test((x[0] + y[0]).replace(/\s/g, '')) : gap <= within && !text.slice(end, y.index).includes(BREAK);
   };
   let before: RegExpExecArray | null = null;
+  let x = a.exec(text);
+  if (!x) return null; // mostly so, and then the second one is not looked for
   let y = b.exec(text);
-  for (let x = a.exec(text); x; x = a.exec(text)) {
+  for (; x; x = a.exec(text)) {
     while (y && y.index < x.index) [before, y] = [y, b.exec(text)];
     if (y && close(x, y)) return span(x, y);
     if (!after && before && close(before, x)) return span(before, x);

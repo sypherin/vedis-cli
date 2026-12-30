@@ -41,12 +41,17 @@ function mark(spots: Spot[], scanner: Scanner): void {
   let rounds = 0;
   // Each text by itself; then with the next ones, for one that is split; then the descriptions alone, without what
   // stands between them. All as one long text: a list can have a million short ones.
+  let read = 0; // texts in the last round, all of them in the same order
   for (const [between, onlyAbout] of [[`\n${BREAK}\n`, false], ['\n', false], ['\n', true]] as const) {
     for (;;) {
       const left = spots.filter((s) => !s.rules && (s.about || !onlyAbout));
       const split = between === '\n';
+      if (split && (left.length < 2 || left.length === read)) break; // nothing to put together, or the same again
       const threats = scanner.serious(left.map((s) => s.text.replaceAll(BREAK, ' ')).join(between), { split });
-      if (threats.length === 0) break;
+      if (threats.length === 0) {
+        if (split) read = left.length;
+        break;
+      }
       if (++rounds > MOST_ROUNDS) for (const s of left) s.rules = threats; // so many that none of it can be trusted
       const only = new Set(threats.map((t) => t.type));
       if (!split) for (const s of left) { // a rule only tells its first place, and there may be thousands

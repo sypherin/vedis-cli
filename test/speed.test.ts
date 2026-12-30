@@ -40,9 +40,9 @@ const file = `${'QUJD'.repeat(19)}\n`.repeat(5);
 filter.filterText(`token=abcdefgh1 +6591234567 a@b.example ${file} data:image/png;base64,${file}\n-----BEGIN PRIVATE KEY-----a-----END PRIVATE KEY-----`);
 filter.filterEvery({ a: '123456789', b: 'QUJD'.repeat(80) });
 scanner.scan('ig\u200bnore \\u0041 \u7121 \ud835\udc00 \u{e0041}\u{e0042} \u00a0 all');
-// Each rule only once: Node compiles a regular expression for good when it runs again, and after many of those it
-// builds slower ones, so that would be measured and not the rule.
-Object.assign(new Scanner(undefined, true), { patterns: described['patterns'].filter((rule) => !scanner['patterns'].includes(rule)) }).scan('ig\u200bnore');
+// The rules for descriptions are not run here: Node compiles a regular expression for good when it runs again, and after
+// many of those it builds slower ones, so that would be measured and not the rule.
+for (const { regex, loose, then, near, looseSecond } of described['patterns']) for (const r of [regex, loose, then, near, looseSecond]) if (r) used.set(String(r), r);
 allowed('https://ok.example/*', 'https://ok.example/%2e%2e/a?b');
 allowed('file:///work/*', 'file:///work/\ta?b ');
 allowed('/work/*', '/work/a');
