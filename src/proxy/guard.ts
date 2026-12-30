@@ -1,14 +1,17 @@
 // The checks every message goes through, in both directions: one place for `proxy` (stdio) and `serve`
 // (SSE), which only supply how a message is sent on. Whatever cannot be checked is not passed on.
+import type { ChildProcess } from 'node:child_process';
+import { finished } from 'node:stream/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import chalk from 'chalk';
-import type { AuditEntry, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, VedisConfig } from '../types.js';
+import type { AuditEntry, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, Threat, VedisConfig } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
 import { PolicyEngine } from '../middleware/policy.js';
 import { OutputFilter } from '../middleware/filter.js';
 import { BrainClient } from '../middleware/brain.js';
 import type { Forwarder } from './forwarder.js';
 import { buildCallEvent, type EventSeed } from './ingest-record.js';
-import { isObject, oneLine, mapText } from './message.js';
+import { isObject, oneLine, mapText, allTexts } from './message.js';
 
 type Id = string | number;
 
@@ -16,7 +19,7 @@ interface Pending {
   method: string;
   tool?: string;
   startTime: number;
-  sent: boolean; // false while the call is still being checked: nothing can answer it yet
+  sent: boolean; // false while it is still being checked: nothing can answer it yet, and a cancel drops it
   seed?: EventSeed; // request-side decision, held until the answer arrives so one call == one record
 }
 
@@ -26,13 +29,17 @@ export interface Link {
   eventTag: string; // start of its event ids
   eventSeq: number;
   pending: Map<Id, Pending>;
+  turn: Promise<void>; // done when the client's last message has gone on or was refused
+  given: Promise<void>; // done when every answer the tool server gave has gone on or was refused
+  ended: boolean; // the tool server is gone, and only its last answers are still on their way
+  asks: (JsonRpcRequest | null)[]; // the tool server's own requests: the first is being checked, the rest wait; null = withdrawn
   toClient(msg: JsonRpcMessage): void;
   toServer(msg: JsonRpcMessage): void;
 }
 
 const isId = (v: unknown): v is Id => typeof v === 'string' || typeof v === 'number';
 const isAnswer = (m: JsonRpcRequest | JsonRpcResponse): m is JsonRpcResponse => !('method' in m);
-const errorFor = (id: Id, code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id, error: { code, message } });
+export const errorFor = (id: Id, code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id, error: { code, message } });
 
 /**
  * An answer, or a request/notification, with only the fields that belong to it; null for anything else.
@@ -58,25 +65,37 @@ function read(msg: unknown): JsonRpcRequest | JsonRpcResponse | null {
 /** Names of things, not text: changing them would break the protocol. */
 const NAMES = new Set(['progressToken', 'requestId', 'taskId', 'uri']);
 
+/** How many requests of the tool server's own may wait for the AI check, next to the one being checked. */
+const MAX_WAITING = 20;
+
+const CUT = '[REDACTED]';
+/** The AI service reads JSON, so it may quote a span the way JSON writes it. */
+const unquote = (span: string): string => { try { return String(JSON.parse(`"${span}"`)); } catch { return span; } };
+
 /** Cut the spans out of every text in `value`; overlapping spans go as one. `made` = how many were found. */
 export function cutSpans(value: unknown, spans: string[]): { value: unknown; made: number } {
   const found = new Set<string>();
   const cut = (text: string): string => {
     const hits: [number, number][] = [];
     for (const s of spans) {
-      let as = s; // the service reads JSON, so it may quote a span the way JSON writes it
-      if (!text.includes(s)) try { as = String(JSON.parse(`"${s}"`)); } catch { continue; }
+      const as = text.includes(s) ? s : unquote(s);
       for (let i = text.indexOf(as); as && i >= 0; i = text.indexOf(as, i + 1)) { hits.push([i, i + as.length]); found.add(s); }
     }
     let out = '', end = 0;
     for (const [from, to] of hits.sort((a, b) => a[0] - b[0])) {
-      if (from >= end) out += text.slice(end, from) + '[REDACTED]';
+      if (from >= end) out += text.slice(end, from) + CUT;
       end = Math.max(end, to);
     }
     return out + text.slice(end);
   };
   return { value: mapText(value, cut), made: found.size };
 }
+
+/** Is any of the spans still somewhere in `value`, in a field name or a number for one? */
+const stillThere = (value: unknown, spans: string[]): boolean => {
+  const texts = allTexts(value).flatMap((text) => text.split(CUT));
+  return spans.some((s) => [s, unquote(s)].some((as) => as && texts.some((text) => text.includes(as))));
+};
 
 /** Text of an MCP tool result, for the response_digest / response_bytes columns. */
 function responseTextOf(result: unknown): string | null {
@@ -114,13 +133,18 @@ export class Guard {
     this.filter = new OutputFilter(config.filter);
     this.brain = new BrainClient(config.brain);
     if (this.brain.isWanted && !this.brain.isEnabled) {
-      console.error(chalk.red('[vedis] WARNING: the AI check is on but has no address or token, so it checks NOTHING. The word rules work alone.'));
+      console.error(chalk.red('[vedis] WARNING: the AI check is on but has no address or token, so it checks NOTHING. Tool calls still go through the word rules. In tool results private data and secrets are cut, and words that look like an attack only get a warning.'));
     }
   }
 
   /** Client → tool server. */
   async fromClient(link: Link, msg: unknown): Promise<void> {
+    // Messages are checked side by side, but go on in the order they came.
+    const before = link.turn;
+    let done = () => {};
+    link.turn = new Promise((resolve) => { done = resolve; });
     let m: JsonRpcRequest | JsonRpcResponse | null = null;
+    let open: Pending | undefined;
     try {
       if (Array.isArray(msg)) { // MCP has no batches since 2025-06-18, and one would carry calls past the checks
         this.drop('request', 'a batch, send the messages one by one');
@@ -136,11 +160,18 @@ export class Guard {
           this.drop('request', 'its id is still in use', m);
           return link.toClient(errorFor(m.id, -32600, 'Vedis: this id is still in use'));
         }
+        if (this.withdraw(link, m)) return;
         if (m.method === 'tools/call') {
-          if (!await this.checkCall(link, m)) return;
+          if (!await this.checkCall(link, m, before)) return;
         } else if (m.id !== undefined) {
-          link.pending.set(m.id, { method: m.method, startTime: Date.now(), sent: true });
+          open = { method: m.method, startTime: Date.now(), sent: false };
+          link.pending.set(m.id, open);
         }
+      }
+      await before;
+      if (open) {
+        if (link.pending.get((m as { id: Id }).id) !== open) return; // cancelled in the meantime
+        open.sent = true;
       }
       link.toServer(m);
     } catch { // nested too deep to read, for one
@@ -149,33 +180,79 @@ export class Guard {
         link.pending.delete(m.id);
         link.toClient(errorFor(m.id, -32603, 'Vedis could not check this message'));
       }
+    } finally {
+      void before.then(done);
     }
+  }
+
+  /** A cancel for something that has not been sent yet: that is dropped, and the tool server hears of neither. */
+  private withdraw(link: Link, m: JsonRpcRequest): boolean {
+    if (m.method !== 'notifications/cancelled' || m.id !== undefined || !isObject(m.params)) return false;
+    const id = m.params['requestId'] as Id;
+    const open = link.pending.get(id);
+    if (!open || open.sent) return false;
+    link.pending.delete(id);
+    const method = oneLine(open.method);
+    console.error(chalk.yellow(`[vedis] Cancelled before it was sent: ${open.tool ?? method}`));
+    this.audit({
+      timestamp: new Date().toISOString(), direction: 'request', method, tool: open.tool, blocked: false,
+      threats: [], filtered: [], latencyMs: Date.now() - open.startTime, reason: 'cancelled before it was sent',
+    });
+    return true;
   }
 
   /** Tool server → client. */
   async fromServer(link: Link, msg: unknown): Promise<void> {
-    let m: JsonRpcRequest | JsonRpcResponse | null = null;
-    let pending: Pending | undefined;
     try {
-      m = read(msg);
+      const m = read(msg);
       if (!m) return this.drop('response', Array.isArray(msg) ? 'a batch' : 'not a JSON-RPC message');
       if (isAnswer(m)) {
         const p = link.pending.get(m.id);
         if (!p?.sent) return this.drop('response', 'an answer to no open request');
-        pending = p;
         link.pending.delete(m.id); // one request, one answer
-        if (p.method === 'tools/call') await this.checkAnswer(link, m, p);
-      } else if (!await this.checkServerMessage(link, m)) return;
-      link.toClient(m);
+        link.given = this.passAnswer(link, m, p, link.given);
+      } else if (m.id === undefined) this.passNotice(link, m);
+      else await this.checkInTurn(link, m);
     } catch {
-      this.drop('response', 'it could not be checked', { method: pending?.method, tool: pending?.tool });
-      if (m && pending) link.toClient(errorFor(m.id!, -32603, 'Vedis could not check this answer'));
-      else if (m && !isAnswer(m) && m.id !== undefined) link.toServer(errorFor(m.id, -32603, 'Vedis could not check this request'));
+      this.drop('response', 'it could not be checked');
     }
   }
 
+  /** Done when this answer and all those before it have gone on. */
+  private async passAnswer(link: Link, m: JsonRpcResponse, pending: Pending, before: Promise<void>): Promise<void> {
+    try {
+      if (pending.method === 'tools/call') await this.checkAnswer(link, m, pending);
+      if (link.ended) await before; // until then an answer does not wait for a slower one
+      link.toClient(m);
+    } catch {
+      this.drop('response', 'it could not be checked', pending);
+      link.toClient(errorFor(m.id, -32603, 'Vedis could not check this answer'));
+    }
+    await before;
+  }
+
+  /**
+   * The tool server has ended: wait until the answers it already gave have had their check and gone out, in order.
+   * Ends at the latest one AI time limit after its output is read.
+   */
+  async lastAnswers(link: Link, child: ChildProcess): Promise<void> {
+    link.ended = true;
+    child.kill(); // it may only have stopped reading
+    // Its last lines can still be on the way. A program it started can hold its output open for ever, so not for long.
+    await Promise.race([finished(child.stdout!, { writable: false }).catch(() => {}), sleep(1000)]);
+    child.stdout!.destroy();
+    await link.given;
+  }
+
+  /** The link is over: every call that is still open gets an error. */
+  giveUp(link: Link, why: string): void {
+    for (const id of link.pending.keys()) link.toClient(errorFor(id, -32000, `Vedis: ${why}`));
+    link.pending.clear();
+    link.asks.length = 0;
+  }
+
   /** The main interception point. True = the call may go to the tool server. */
-  private async checkCall(link: Link, req: JsonRpcRequest): Promise<boolean> {
+  private async checkCall(link: Link, req: JsonRpcRequest, before: Promise<void>): Promise<boolean> {
     const startTime = Date.now();
     const { id, method, params } = req;
     const name = isObject(params) ? params['name'] : undefined;
@@ -228,6 +305,8 @@ export class Guard {
 
     // 3. AI check, in the modes that inspect calls
     const ai = await this.askAi('request', tool, params, flagged);
+    if (!ai.block) await before;
+    if (link.pending.get(id) !== pending) return false; // cancelled in the meantime
     if (ai.block) {
       record({ blocked: true });
       return refuse('brain', `brain: ${ai.block}`, -32003, `Vedis brain: ${ai.block}`, scan.score);
@@ -277,31 +356,71 @@ export class Guard {
     });
   }
 
-  /** The server's own requests and notifications (sampling, logging, progress). True = pass it on. */
-  private async checkServerMessage(link: Link, m: JsonRpcRequest): Promise<boolean> {
-    // Bare progress counts and list_changed have no words to check.
-    const bare = /^notifications\/(progress|(tools|resources|prompts)\/list_changed)$/.test(m.method)
-      && Object.entries(m.params ?? {}).every(([k, v]) => typeof v === 'number' && /^(progressToken|progress|total)$/.test(k));
-    if (bare) return true;
+  /**
+   * A notification (log, progress, list_changed): private data and secrets are cut and it goes on at once, in order.
+   * The AI does not judge these. A tool server can send thousands, and they would take the place of its results.
+   */
+  private passNotice(link: Link, m: JsonRpcRequest): void {
+    if (m.method === 'notifications/cancelled' && isObject(m.params)) { // of a request the client has not seen yet
+      const { requestId } = m.params;
+      const at = link.asks.findIndex((ask) => ask !== null && ask.id === requestId);
+      if (at >= 0) { link.asks[at] = null; return; }
+    }
     const startTime = Date.now();
     const label = oneLine(m.method);
-    const c = await this.checkContent(label, { method: m.method, params: m.params }, true);
-    this.auditContent(label, undefined, c, Date.now() - startTime);
-    if (c.block) {
-      if (m.id !== undefined) link.toServer(errorFor(m.id, -32003, `Vedis brain blocked this request (${c.block})`));
-      return false;
-    }
-    Object.assign(m, c.payload);
-    return true;
+    const { payload, filtered } = this.cutPrivate(label, { method: m.method, params: m.params }, true);
+    // Bare progress counts and list_changed have no words in them and would only fill the audit.
+    const bare = /^notifications\/(progress|(tools|resources|prompts)\/list_changed)$/.test(m.method)
+      && Object.entries(m.params ?? {}).every(([k, v]) => typeof v === 'number' && /^(progressToken|progress|total)$/.test(k));
+    if (!bare) this.auditContent(label, undefined, { filtered }, Date.now() - startTime);
+    link.toClient(Object.assign(m, payload));
   }
 
-  /** Local filter (PII / secrets), then the AI check, on something the tool server sent. */
-  private async checkContent(label: string, payload: unknown, everyText: boolean) {
-    const local = everyText ? this.filter.filterEvery(payload, NAMES) : this.filter.filterResult(payload);
-    const { filtered } = local;
-    payload = local.result;
+  /** A request of the tool server's own (sampling, elicitation): one at a time, so its results always have room at the AI. */
+  private async checkInTurn(link: Link, m: JsonRpcRequest): Promise<void> {
+    if (this.brain.isEnabled && link.asks.length > MAX_WAITING) {
+      this.drop('response', `${MAX_WAITING} of its requests are already waiting for a check`, m);
+      return link.toServer(errorFor(m.id!, -32000, 'Vedis: too many requests are waiting for a check'));
+    }
+    link.asks.push(m);
+    if (link.asks.length > 1) return; // the loop below is running, and gets to it
+    for (; link.asks.length > 0; link.asks.shift()) {
+      if (link.asks[0]) await this.checkRequest(link, link.asks[0]);
+    }
+  }
+
+  private async checkRequest(link: Link, m: JsonRpcRequest): Promise<void> {
+    const startTime = Date.now();
+    const label = oneLine(m.method);
+    try {
+      const c = await this.checkContent(label, { method: m.method, params: m.params }, true);
+      this.auditContent(label, undefined, c, Date.now() - startTime);
+      if (link.asks[0] !== m) return; // withdrawn in the meantime, or the session is over
+      if (c.block) link.toServer(errorFor(m.id!, -32003, `Vedis brain blocked this request (${c.block})`));
+      else link.toClient(Object.assign(m, c.payload));
+    } catch {
+      this.drop('response', 'it could not be checked', m);
+      link.toServer(errorFor(m.id!, -32603, 'Vedis could not check this request'));
+    }
+  }
+
+  /** The local filter: private data and secrets are cut out of something the tool server sent. */
+  private cutPrivate(label: string, payload: unknown, everyText: boolean) {
+    const { result, filtered } = everyText ? this.filter.filterEvery(payload, NAMES) : this.filter.filterResult(payload);
     if (filtered.length > 0) console.error(chalk.magenta(`[vedis] Filtered output for ${label}: ${filtered.join(', ')}`));
-    return { filtered, ...await this.askAi('response', label, payload, filtered.length > 0) };
+    return { payload: result, filtered };
+  }
+
+  /** The local filter, then the AI check. What the AI did not judge gets the word rules, and those only warn. */
+  private async checkContent(label: string, received: unknown, everyText: boolean) {
+    const { payload, filtered } = this.cutPrivate(label, received, everyText);
+    const ai = await this.askAi('response', label, payload, filtered.length > 0);
+    const { threats, score } = ai.judged || ai.block ? { threats: [], score: 0 } : this.scanner.scan(allTexts(ai.payload).join('\n'));
+    if (threats.length > 0) {
+      const names = threats.map((t) => t.type).join(', ');
+      console.error(chalk.yellow(`[vedis] WARNING: ${label} sent words that look like an attack: ${names} (score: ${score}). No AI check judged them, and they were passed on.`));
+    }
+    return { filtered, threats, ...ai };
   }
 
   /**
@@ -311,20 +430,26 @@ export class Guard {
    * Modes: 'all' = everything; 'flagged' = only what the local rules touched; 'external' = responses only.
    */
   private async askAi(direction: 'request' | 'response', label: string, payload: unknown, touched: boolean) {
-    const out = { payload, block: '', redacted: false, aiCheck: '' };
+    const out = { payload, block: '', redacted: false, aiCheck: '', judged: false };
     const { mode } = this.brain;
     if (!this.brain.isWanted || !(mode === 'all' || (mode === 'flagged' ? touched : direction === 'response'))) return out;
     const note = (why: string) => {
       out.aiCheck += (out.aiCheck && '; ') + why;
-      console.error(chalk.yellow(`[vedis] WARNING: the AI check ${why} (${label}). The word rules alone cover what it missed.`));
+      console.error(chalk.yellow(`[vedis] WARNING: the AI check ${why} (${label}). ${direction === 'request' ? 'Only the word rules checked what it missed.' : 'In what it missed, private data and secrets are cut, but an attack only gets a warning.'}`));
     };
     const v = await this.brain.analyze({ direction, payload, context: { tool: label } }, note);
+    out.judged = v !== null && !out.aiCheck;
     if (v?.verdict === 'block') {
       out.block = oneLine(v.threats.map((t) => t.type).join(', ') || 'threat detected', 200);
       console.error(chalk.red(`[vedis] BLOCKED by brain: ${label} — ${out.block}`));
     } else if (v?.verdict === 'redact') {
       const spans = [...new Set(v.redactions.filter((r) => r && typeof r === 'string'))];
       const { value, made } = cutSpans(payload, spans);
+      if (stillThere(value, spans)) {
+        out.block = 'text that has to be hidden is still in it, in a field name or a number';
+        console.error(chalk.red(`[vedis] BLOCKED: ${label} — ${out.block}`));
+        return out;
+      }
       if (made > 0) {
         out.payload = value;
         out.redacted = true;
@@ -335,10 +460,10 @@ export class Guard {
     return out;
   }
 
-  private auditContent(method: string, tool: string | undefined, c: { block: string; filtered: string[]; aiCheck: string }, latencyMs: number): void {
+  private auditContent(method: string, tool: string | undefined, c: { block?: string; filtered: string[]; threats?: Threat[]; aiCheck?: string }, latencyMs: number): void {
     this.audit({
       timestamp: new Date().toISOString(), direction: 'response', method, tool, blocked: Boolean(c.block),
-      threats: [], filtered: c.filtered, latencyMs, ...(c.aiCheck && { aiCheck: c.aiCheck }),
+      threats: c.threats ?? [], filtered: c.filtered, latencyMs, ...(c.aiCheck && { aiCheck: c.aiCheck }),
     });
   }
 

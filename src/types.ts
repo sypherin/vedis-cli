@@ -213,7 +213,7 @@ export interface AuditEntry {
   threats: Threat[];
   filtered: string[];
   latencyMs: number;
-  reason?: string; // why a message was dropped for its shape
+  reason?: string; // why a message went no further without a rule against it: its shape, or a cancel
   aiCheck?: string; // set when the AI check gave no full answer and this item went on without one
 }
 

@@ -8,12 +8,12 @@ import chalk from 'chalk';
 
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8'));
 import { MessageParser, serializeMessage, isRequest, relayLines } from './message.js';
-import type { JsonRpcMessage, VedisConfig, AuditEntry } from '../types.js';
+import type { JsonRpcMessage, JsonRpcRequest, VedisConfig, AuditEntry } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
 import { AuditLogger } from '../middleware/audit.js';
 import { RateLimiter } from '../middleware/rate-limiter.js';
 import { Forwarder } from './forwarder.js';
-import { Guard, type Link } from './guard.js';
+import { errorFor, Guard, type Link } from './guard.js';
 import { getDashboardHTML } from '../dashboard.js';
 import { getLandingHTML } from '../landing.js';
 
@@ -76,11 +76,7 @@ export class SSEServer {
     // Graceful shutdown
     const shutdown = () => {
       console.error(chalk.yellow('[vedis] Shutting down...'));
-      for (const [id, session] of this.sessions) {
-        session.upstream.close();
-        if (!session.res.writableEnded) session.res.end();
-        this.sessions.delete(id);
-      }
+      for (const session of this.sessions.values()) this.endSession(session, 'the proxy is shutting down');
       // Bounded flush of telemetry + audit before exit; an unreachable cockpit must
       // never hold the server open (unspooled records survive in the spool either way).
       void Promise.all([
@@ -94,6 +90,11 @@ export class SSEServer {
     };
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
+
+    server.on('error', (err) => {
+      console.error(chalk.red(`[vedis] ${server.listening ? 'Server error' : `Cannot listen on ${host}:${port}`}: ${err.message}`));
+      if (!server.listening) process.exit(1);
+    });
 
     server.listen(port, host, () => {
       console.error(chalk.blue(`[vedis] SSE server listening on ${host}:${port}`));
@@ -113,7 +114,14 @@ export class SSEServer {
       return;
     }
 
-    const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch { // "//", for one
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not a valid address' }));
+      return;
+    }
 
     // Health check
     if (url.pathname === '/health') {
@@ -135,7 +143,7 @@ export class SSEServer {
 
     // Message endpoint — client POSTs JSON-RPC messages here
     if (url.pathname === '/message' && req.method === 'POST') {
-      this.handleMessage(req, res);
+      this.handleMessage(url, req, res);
       return;
     }
 
@@ -200,18 +208,18 @@ export class SSEServer {
 
   private readBody(req: IncomingMessage, maxBytes: number = 1_048_576): Promise<string> {
     return new Promise((resolve, reject) => {
-      let body = '';
+      const chunks: Buffer[] = []; // joined before decoding: a chunk can end in the middle of a character
       let size = 0;
-      req.on('data', (chunk: Buffer | string) => {
-        size += typeof chunk === 'string' ? chunk.length : chunk.byteLength;
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.byteLength;
         if (size > maxBytes) {
           req.destroy();
           reject(new Error('Body too large'));
           return;
         }
-        body += chunk;
+        chunks.push(chunk);
       });
-      req.on('end', () => resolve(body));
+      req.on('end', () => resolve(Buffer.concat(chunks).toString()));
       req.on('error', reject);
     });
   }
@@ -249,36 +257,34 @@ export class SSEServer {
    * Spawn a child process as the upstream MCP server for a session.
    * Returns an UpstreamHandle that writes JSON-RPC messages to stdin
    * and calls onMessage for each parsed message from stdout.
+   * onEnd is called when it cannot start, stops reading or exits, maybe more than once. If it did start, it gets the child too.
    */
   private spawnProcessUpstream(
     sessionId: string,
-    res: ServerResponse,
+    command: string,
     onMessage: (msg: JsonRpcMessage) => void,
-    onExit: () => void,
-  ): UpstreamHandle | null {
-    const { command, args = [], env } = this.config.upstream;
-
-    if (!command) return null;
+    onEnd: (why: string, detail?: string, child?: ChildProcess) => void,
+  ): UpstreamHandle {
+    const { args = [], env } = this.config.upstream;
 
     const child = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...env },
     });
+    child.on('error', (err) => onEnd('the tool server could not be started', err.message));
 
-    if (!child.stdin || !child.stdout) {
-      child.kill();
-      return null;
-    }
+    if (!child.stdin || !child.stdout) throw new Error('no connection to its input and output');
+    child.stdin.on('error', (err) => onEnd('the tool server stopped reading', err.message, child));
 
     const parser = new MessageParser(onMessage);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      parser.feed(chunk.toString());
+      parser.feed(chunk);
     });
 
     relayLines(child.stderr, (line) => console.error(chalk.gray(`[tool server ${sessionId.slice(0, 8)}] ${line}`)));
 
-    child.on('exit', onExit);
+    child.on('exit', () => onEnd('the tool server has stopped', '', child));
 
     return {
       send(msg: JsonRpcMessage) {
@@ -298,6 +304,7 @@ export class SSEServer {
   private createUrlUpstream(
     upstreamUrl: string,
     onMessage: (msg: JsonRpcMessage) => void,
+    onFail: (msg: JsonRpcMessage) => void,
   ): UpstreamHandle {
     const parsedUrl = new URL(upstreamUrl);
     const doRequest = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest;
@@ -317,21 +324,26 @@ export class SSEServer {
         };
 
         const req = doRequest(opts, (res) => {
-          let data = '';
-          res.on('data', (chunk: Buffer | string) => { data += chunk; });
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('error', () => onFail(msg)); // cut off halfway
           res.on('end', () => {
+            const data = Buffer.concat(chunks).toString();
             if (!data.trim()) return; // no response body (e.g. notifications)
+            let parsed: JsonRpcMessage;
             try {
-              const parsed = JSON.parse(data) as JsonRpcMessage;
-              onMessage(parsed);
+              parsed = JSON.parse(data) as JsonRpcMessage;
             } catch {
-              // Non-JSON response — skip
+              console.error(chalk.red(`[vedis] Upstream URL answered with something that is not JSON (status ${res.statusCode})`));
+              return onFail(msg);
             }
+            onMessage(parsed);
           });
         });
 
         req.on('error', (err) => {
           console.error(chalk.red(`[vedis] Upstream URL error: ${err.message}`));
+          onFail(msg);
         });
 
         req.write(body);
@@ -373,48 +385,51 @@ export class SSEServer {
       eventTag: sessionId.slice(0, 8),
       eventSeq: 0,
       pending: new Map(),
+      turn: Promise.resolve(),
+      given: Promise.resolve(),
+      ended: false,
+      asks: [],
       toClient: (msg) => { if (!res.writableEnded) res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`); },
       toServer: (msg) => session.upstream.send(msg),
     };
 
     const onMessage = (msg: JsonRpcMessage) => { void this.guard.fromServer(session, msg); };
-    const onExit = () => {
-      this.sessions.delete(sessionId);
-      if (!res.writableEnded) {
-        res.write('event: close\ndata: upstream exited\n\n');
-        res.end();
+    const onEnd = async (why: string, detail?: string, child?: ChildProcess) => {
+      if (child) {
+        if (session.ended) return; // the first reason counts
+        await this.guard.lastAnswers(session, child);
       }
+      this.endSession(session, why, detail);
     };
 
-    let upstream: UpstreamHandle | null;
-
-    if (url) {
-      // URL mode — proxy to a remote MCP server over HTTP(S)
-      upstream = this.createUrlUpstream(url, onMessage);
-      console.error(chalk.green(`[vedis] Session ${sessionId.slice(0, 8)} connected (url: ${url})`));
-    } else {
-      // Process mode — spawn a child process per session
-      upstream = this.spawnProcessUpstream(sessionId, res, onMessage, onExit);
-      if (!upstream) {
-        res.write('event: close\ndata: failed to spawn upstream\n\n');
-        res.end();
-        return;
-      }
-      console.error(chalk.green(`[vedis] Session ${sessionId.slice(0, 8)} connected (process: ${command})`));
-    }
-
-    session.upstream = upstream;
     this.sessions.set(sessionId, session);
+    try {
+      // URL mode proxies to a remote MCP server over HTTP(S), process mode spawns a child process per session
+      session.upstream = url
+        ? this.createUrlUpstream(url, onMessage, (msg) => {
+          const id = isRequest(msg) ? (msg as JsonRpcRequest).id : undefined;
+          if (id !== undefined && session.pending.delete(id)) session.toClient(errorFor(id, -32000, 'Vedis: the tool server gave no answer'));
+        })
+        : this.spawnProcessUpstream(sessionId, command!, onMessage, onEnd);
+    } catch (err) {
+      return this.endSession(session, 'the tool server could not be started', err instanceof Error ? err.message : String(err));
+    }
+    console.error(chalk.green(`[vedis] Session ${sessionId.slice(0, 8)} connected (${url ? `url: ${url}` : `process: ${command}`})`));
 
     // Cleanup on client disconnect
-    res.on('close', () => {
-      this.sessions.delete(sessionId);
-      upstream!.close();
-    });
+    res.on('close', () => this.endSession(session, 'the client has left'));
   }
 
-  private handleMessage(req: IncomingMessage, res: ServerResponse): void {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+  /** End one session: its client gets an answer to everything still open, and the others go on. Safe to call twice. */
+  private endSession(session: Session, why: string, detail = ''): void {
+    if (!this.sessions.delete(session.id)) return;
+    console.error(chalk.yellow(`[vedis] Session ${session.id.slice(0, 8)} ended: ${why}${detail && ` (${detail})`}`));
+    this.guard.giveUp(session, why);
+    if (!session.res.writableEnded) session.res.end(`event: close\ndata: ${why}\n\n`);
+    session.upstream?.close();
+  }
+
+  private handleMessage(url: URL, req: IncomingMessage, res: ServerResponse): void {
     const sessionId = url.searchParams.get('sessionId');
 
     if (!sessionId || !this.sessions.has(sessionId)) {
@@ -429,6 +444,7 @@ export class SSEServer {
       const msg = JSON.parse(body) as unknown;
       await this.handleClientMessage(session, msg, res);
     }).catch((err) => {
+      if (res.headersSent) return;
       const msg = err instanceof Error && err.message === 'Body too large' ? 'Request body too large' : 'Invalid JSON';
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: msg }));

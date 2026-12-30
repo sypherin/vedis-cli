@@ -8,17 +8,20 @@ import type { JsonRpcMessage } from '../types.js';
  */
 export class MessageParser {
   private buffer = '';
+  private decoder = new StringDecoder('utf8'); // a chunk can end in the middle of a character
   private callback: (msg: JsonRpcMessage) => void;
 
   constructor(callback: (msg: JsonRpcMessage) => void) {
     this.callback = callback;
   }
 
-  feed(chunk: string): void {
-    this.buffer += chunk;
-    const lines = this.buffer.split('\n');
+  feed(chunk: Buffer): void {
+    const text = this.decoder.write(chunk);
+    const end = text.lastIndexOf('\n');
+    if (end < 0) { this.buffer += text; return; }
+    const lines = (this.buffer + text.slice(0, end)).split('\n');
     // Keep the last (possibly incomplete) line in the buffer
-    this.buffer = lines.pop() ?? '';
+    this.buffer = text.slice(end + 1);
 
     for (const line of lines) {
       const trimmed = line.trim();
@@ -54,12 +57,26 @@ export function isNotification(msg: unknown): boolean {
   return isObject(msg) && 'method' in msg && !('id' in msg);
 }
 
-/** The same value with every text in it passed through `fn`. */
-export function mapText(value: unknown, fn: (text: string) => string, skip?: Set<string>): unknown {
-  if (typeof value === 'string') return fn(value);
-  if (Array.isArray(value)) return value.map((v) => mapText(v, fn, skip));
+/** The bytes of a picture, a sound or an attached file, written as base64. Anything else under that name is text. */
+function isBytes(block: Record<string, unknown>, key: string): boolean {
+  const named = key === 'data' ? block['type'] === 'image' || block['type'] === 'audio' : key === 'blob' && typeof block['uri'] === 'string';
+  const value = block[key];
+  return named && typeof value === 'string' && !/[^\w+/=\r\n-]/.test(value);
+}
+
+/** The same value with every text in it passed through `fn`, which also gets the field name it is under. File bytes stay as they are. */
+export function mapText(value: unknown, fn: (text: string, key: string) => string, skip?: Set<string>, key = ''): unknown {
+  if (typeof value === 'string') return fn(value, key);
+  if (Array.isArray(value)) return value.map((v) => mapText(v, fn, skip, key));
   if (!isObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, skip?.has(k) ? v : mapText(v, fn, skip)]));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, skip?.has(k) || isBytes(value, k) ? v : mapText(v, fn, skip, k)]));
+}
+
+/** Every text in `value`, field names and numbers too, but no file bytes. */
+export function allTexts(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(allTexts);
+  if (isObject(value)) return Object.entries(value).flatMap(([k, v]) => (isBytes(value, k) ? [k] : [k, ...allTexts(v)]));
+  return value === null || value === undefined ? [] : [String(value)];
 }
 
 /**

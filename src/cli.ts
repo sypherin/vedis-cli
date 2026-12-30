@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import { loadConfig } from './config.js';
 import { StdioProxy } from './proxy/stdio-proxy.js';
@@ -21,8 +21,9 @@ program
   .option('-c, --config <path>', 'Config file path')
   .option('--upstream <command>', 'Upstream MCP server command')
   .option('--scanner <mode>', 'Scanner mode: on/off', 'on')
-  .option('--sensitivity <level>', 'Scanner sensitivity: low/medium/high', 'medium')
-  .option('--action <action>', 'Scanner action: block/warn/log', 'block')
+  // No defaults on these two: without the flag the config file decides
+  .addOption(new Option('--sensitivity <level>', 'Scanner sensitivity').choices(['low', 'medium', 'high']))
+  .addOption(new Option('--action <action>', 'Scanner action').choices(['block', 'warn', 'log']))
   .action(async (opts) => {
     const config = loadConfig(opts.config);
 
