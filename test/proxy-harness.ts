@@ -18,9 +18,11 @@ export async function until<T>(get: () => T | undefined | false, what: string, m
 }
 
 // Stand-in AI: the item's own words pick the verdict. SLOW, ASKED and WAIT<ms> take a while, and ASKED counts how many are open at once.
-export const seen = { asked: 0, askedMost: 0, bodies: [] as string[] };
+export const seen = { now: 0, asked: 0, askedMost: 0, bodies: [] as string[] };
 export const ai = createServer((req, res) => {
   let b = '';
+  seen.now++;
+  res.on('close', () => { seen.now--; });
   req.on('data', (d) => (b += d));
   req.on('end', async () => {
     seen.bodies.push(b);
@@ -40,7 +42,7 @@ await new Promise<void>((r) => ai.listen(0, '127.0.0.1', r));
 const aiUrl = `http://127.0.0.1:${(ai.address() as AddressInfo).port}`;
 
 export interface Client { out: any[]; raw: () => string; send: (raw: string) => Promise<void> }
-export interface Proxy extends Client { port: number; screen: () => string; audit: () => any[]; alive: () => boolean; code: () => number | null; stop: () => void; read: (on: boolean) => void }
+export interface Proxy extends Client { port: number; screen: () => string; audit: () => any[]; alive: () => boolean; code: () => number | null; stop: () => void; read: (on: boolean) => void; end: () => void }
 
 /** Cuts a stream into lines; a character can be spread over two chunks. */
 export const lines = (take: (line: string) => void) => {
@@ -61,10 +63,10 @@ export async function connect(port: number, ends = false): Promise<Client> {
 }
 
 export const UPSTREAM = `{ command: "${process.execPath}", args: ["--import", "tsx", "${join(ROOT, 'test', 'proxy-checks-upstream.ts')}"] }`;
-export interface Setup { token?: string; upstream?: string; more?: string; flags?: string[]; brain?: boolean; scanner?: string; connected?: boolean; mode?: string; server?: string }
+export interface Setup { token?: string; upstream?: string; more?: string; flags?: string[]; brain?: boolean; scanner?: string; connected?: boolean; mode?: string; server?: string; policy?: string }
 
 let n = 0;
-export async function start(kind: 'stdio' | 'serve', { token = 'token: t', upstream = UPSTREAM, more = '', flags = [], brain = true, scanner = 'enabled: true', connected = true, mode = 'all', server = 'host: 127.0.0.1' }: Setup = {}): Promise<Proxy> {
+export async function start(kind: 'stdio' | 'serve', { token = 'token: t', upstream = UPSTREAM, more = '', flags = [], brain = true, scanner = 'enabled: true', connected = true, mode = 'all', policy = 'tools: { denied: [forbidden] }', server = 'host: 127.0.0.1' }: Setup = {}): Promise<Proxy> {
   const jsonl = join(dir, `audit${++n}.jsonl`);
   const cfg = join(dir, `config${n}.yaml`);
   let port = 0;
@@ -76,7 +78,7 @@ export async function start(kind: 'stdio' | 'serve', { token = 'token: t', upstr
   }
   writeFileSync(cfg, `upstream: ${upstream}
 scanner: { ${scanner} }
-policy: { tools: { denied: [forbidden] } }
+policy: { ${policy} }
 filter: { enabled: true }
 audit: { enabled: true, jsonl: "${jsonl}" }
 brain: { enabled: ${brain}, url: "${aiUrl}", mode: ${mode}, ${token} }
@@ -91,14 +93,14 @@ ${more}
   child.stderr!.setEncoding('utf8');
   child.stderr!.on('data', (c) => { log += c; });
   const p: Proxy = {
-    out, port, raw: () => '', screen: () => log, alive: () => !closed, code: () => child.exitCode, stop: () => { child.kill('SIGKILL'); }, read: (on) => { if (on) child.stdout!.resume(); else child.stdout!.pause(); },
+    out, port, raw: () => '', screen: () => log, alive: () => !closed, code: () => child.exitCode, stop: () => { child.kill('SIGKILL'); }, end: () => { child.stdin!.end(); }, read: (on) => { if (on) child.stdout!.resume(); else child.stdout!.pause(); },
     audit: () => readFileSync(jsonl, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)),
     send: async (raw) => { child.stdin!.write(raw + '\n'); },
   };
   if (kind === 'stdio') {
     child.stdin!.on('error', () => {}); // a dead proxy is reported by the test, not by a crash here
     child.stdout!.on('data', lines((l) => out.push(JSON.parse(l))));
-    await until(() => /Scanner:/.test(log) || !p.alive(), 'the proxy to start');
+    await until(() => /Scanner:|could not be started/.test(log) || !p.alive(), 'the proxy to start');
   } else {
     await until(() => /listening/.test(log), 'the proxy to start');
     if (connected) Object.assign(p, await connect(port));
@@ -107,7 +109,10 @@ ${more}
 }
 
 let passed = 0, failed = 0;
+/** With ONLY=<part of a name> in the environment just those tests run, and the last line says so. */
+const only = process.env['ONLY'];
 export async function t(name: string, fn: () => void | Promise<void>) {
+  if (only && !name.includes(only)) return;
   try { await fn(); passed++; console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${(e as Error).message.split('\n')[0]}`); }
 }
 export const call = (id: unknown, name: unknown, args: object = {}) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
@@ -117,6 +122,6 @@ export function finish(what: string): never {
   ai.closeAllConnections();
   ai.close();
   rmSync(dir, { recursive: true, force: true });
-  console.log(`${passed}/${passed + failed} ${what} tests passed`);
+  console.log(`${passed}/${passed + failed} ${what} tests passed${only ? ` (only: ${only})` : ''}`);
   process.exit(failed || !passed ? 1 : 0);
 }
