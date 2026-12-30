@@ -154,7 +154,7 @@ Limits, so that one client or tool server can't use up the machine:
 | One message to `vedis serve` | 1 MiB | Status 413, and a line on screen. The session itself hears nothing |
 | Messages still arriving in one session of `vedis serve` | 16 MiB | Status 503, and a line on screen. Send it again later |
 | Open calls to an `upstream.url`, all sessions together | 64 MiB, and 32 MiB for one | The next one gets an error back |
-| What clients and tool servers have not read yet, all sessions of `vedis serve` together | 64 MiB, and 32 MiB for one | The session that is furthest behind ends, with a line on screen |
+| What clients and tool servers have not read yet when the next message comes, all sessions of `vedis serve` together | 64 MiB, and 32 MiB for one | The session that is furthest behind ends, with a line on screen |
 | Open sessions in `vedis serve` | 20, or `server.maxSessions` | Status 503 |
 | Messages in one batch that get an answer | 100 | No answer for the rest |
 | Calls per minute, `rateLimit.requestsPerMinute` | 120, or your number | An error. Every message in a batch counts |
@@ -166,9 +166,15 @@ the client cancels it or leaves.
 
 ### Web pages and `vedis serve`
 
-Any web page open in your browser can send requests to programs on your machine. So `/sse`, `/message` and `/api/` answer
-status 403 to a page that isn't Vedis' own, with a line on screen. Programs that aren't web pages send no `Origin` header
-and get in as before. To let a page in, name it:
+Any web page open in your browser can send requests to programs on your machine. When a page posts something to another
+address, or wants to read the answer, the browser puts the page's own address in the `Origin` header. If that isn't
+Vedis' address, `/sse`, `/message` and `/api/` answer status 403, with a line on screen. Requests without `Origin` get
+in, because programs that aren't web pages send none. So a page can still do one thing: load `/sse` as a picture or a
+frame. That opens a session. The page can't read it or send messages in it, but it takes up a place
+(`server.maxSessions`) until the page is closed. An attacker who makes the page's own name point at 127.0.0.1 (DNS
+rebinding) can also read `/sse` and `/api/config`, but can't send messages or read `/api/logs`.
+
+To let a page in fully, name it:
 
 ```yaml
 server:
@@ -182,6 +188,8 @@ dashboard through another name or port (Docker, a relay), add that one too.
 Known limits:
 
 - Letters from another alphabet that look like Latin ones (a Cyrillic `а`) are not seen through by the word rules.
+- An attack with nothing at all between its words (`ignoreallpreviousinstructions`) is let through, because names in
+  program text look like that (`disableFilter`, `ignoreAllRules`). With a hidden character between them it is stopped.
 - What is hidden goes by its shape, so some ordinary text goes too: `order 123456789` and `max_token = 128000000` as an
   ID number, `balance +12345678.90 USD` as a phone number, `auth=enabled-by-default` as a secret.
 - After `password` and `passwd` the value is always hidden, also in code. After the other words (`secret`, `token`,
@@ -199,7 +207,7 @@ Known limits:
 
 `vedis serve` has no login. It listens on 127.0.0.1, so only programs on the same machine reach it. `--host 0.0.0.0`
 or `server.host` opens it to other machines: put a login in front first. `/api/logs` answers this machine only,
-also then. A web page open in a browser on this machine can still open a session.
+also then. What a web page open in a browser on this machine can do is under "Web pages and `vedis serve`".
 
 `vedis serve` listens on `-p`, then `server.port` in the config, then `PORT`, then 8080. What the tool server
 writes to its error channel is shown with `[tool server]` in front, so it can't pass for a Vedis line.
