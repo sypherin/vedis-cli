@@ -183,7 +183,7 @@ t(`${PRIVATE.length} numbers and secrets are hidden`, () => {
   if (left.length) throw new Error(`${left.length} of ${PRIVATE.length} still there: ${JSON.stringify(left.map(([x]) => x))}`);
 });
 t('files written as text: 400 of them arrive as they are, a key and what stands around them is still hidden', () => {
-  const PHONE = '+6591234567';
+  const PHONE = '+6591234567', GOOGLE = 'AIzaSyA1234567890abcdefghijklmnopqrstuv';
   const kinds: ((bytes: string) => string)[] = [
     (b) => `data:image/png;base64,${b}==`, (b) => `![a](data:image/svg+xml;charset=utf-8;base64,${b})`,
     (b) => `-----BEGIN CERTIFICATE-----\n${b.match(/.{1,64}/g)!.join('\n')}\n-----END CERTIFICATE-----`,
@@ -191,7 +191,7 @@ t('files written as text: 400 of them arrive as they are, a key and what stands 
   ];
   let changed = 0, lost = 0;
   for (let i = 0; i < 400; i++) {
-    const bytes = randomBase64(700) + `/${PHONE}/4111111111111111/` + randomBase64(700);
+    const bytes = randomBase64(10) + GOOGLE + randomBase64(651) + `/${PHONE}/4111111111111111/` + randomBase64(700);
     const text = kinds[i % 4](bytes);
     if (cut(text) !== text) changed++;
     const both = cut(`mail a.person@example.com ${text} call ${PHONE}`);
@@ -199,6 +199,12 @@ t('files written as text: 400 of them arrive as they are, a key and what stands 
   }
   assert.deepEqual({ changed, lost }, { changed: 0, lost: 0 });
   for (const kind of kinds) assert.match(cut(kind(randomBase64(64 * 4) + '/AKIAABCDEFGHIJKLMNOP/' + randomBase64(200))), /AWS_KEY_REDACTED/);
+  const rows = Array.from({ length: 5 }, () => randomBase64(76));
+  for (const end of ['\n', '\r\n']) {
+    assert.match(cut([...rows, GOOGLE].join(end)), /GOOGLE_KEY_REDACTED/); // on a line of its own
+    assert.match(cut(JSON.stringify([...rows, GOOGLE].join(end))), /GOOGLE_KEY_REDACTED/);
+  }
+  assert.match(cut(`https://example.com/a/long/way/to/the/map/${GOOGLE}`), /GOOGLE_KEY_REDACTED/);
 });
 t('a list of numbers is not a file', () => {
   const list = Array.from({ length: 200 }, (_, i) => `+65912${String(34567 + i)}`).join('\n');

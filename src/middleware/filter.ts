@@ -1,7 +1,8 @@
 import { isObject, mapText } from '../proxy/message.js';
 import type { FilterConfig } from '../types.js';
 
-type FilterPattern = { name: string; cut: (text: string) => string };
+/** `inFile`: what to do instead where the text is the bytes of a file. */
+type FilterPattern = { name: string; cut: (text: string) => string; inFile?: (text: string) => string };
 const all = (regex: RegExp, replacement: string) => (text: string) => text.replace(regex, replacement);
 
 /**
@@ -78,7 +79,11 @@ const SECRET_PATTERNS: FilterPattern[] = [
   { name: 'aws_key', cut: all(/(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}/g, '[AWS_KEY_REDACTED]') },
   { name: 'aws_secret', cut: all(/(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*[A-Za-z0-9/+=]{40}/g, '[AWS_SECRET_REDACTED]') },
   { name: 'github_token', cut: all(/(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}/g, '[GITHUB_TOKEN_REDACTED]') },
-  { name: 'google_api', cut: all(/AIza[0-9A-Za-z_-]{35}/g, '[GOOGLE_KEY_REDACTED]') },
+  {
+    name: 'google_api', cut: all(/AIza[0-9A-Za-z_-]{35}/g, '[GOOGLE_KEY_REDACTED]'),
+    // Four letters and then almost anything: 1 in 250 pictures of 150 KB has that by chance. A key starts its line.
+    inFile: all(/(?:(?<![A-Za-z0-9+/])|(?<=\\n))AIza[0-9A-Za-z_-]{35}/g, '[GOOGLE_KEY_REDACTED]'),
+  },
   { name: 'slack_token', cut: all(/xox[bpors]-[0-9a-zA-Z-]{10,}/g, '[SLACK_TOKEN_REDACTED]') },
   { name: 'stripe_key', cut: all(/(?:sk|pk)_(?:test|live)_[0-9a-zA-Z]{24,}/g, '[STRIPE_KEY_REDACTED]') },
   { name: 'jwt', cut: withTail(/eyJ(?:[A-Za-z0-9_-]{10,}(\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})?)?/g, '[JWT_REDACTED]') },
@@ -136,8 +141,9 @@ export class OutputFilter {
     let result = text;
     for (const pattern of this.patterns) {
       if (skip.has(pattern)) continue;
-      const cut = PII.has(pattern)
-        ? result.split(FILE_BYTES).map((part, i) => (i % 2 ? part : pattern.cut(part))).join('') // every second part is a file
+      const inFile = PII.has(pattern) ? (bytes: string) => bytes : pattern.inFile;
+      const cut = inFile
+        ? result.split(FILE_BYTES).map((part, i) => (i % 2 ? inFile(part) : pattern.cut(part))).join('') // every second part is a file
         : pattern.cut(result);
       if (cut !== result) filtered.push(pattern.name);
       result = cut;
