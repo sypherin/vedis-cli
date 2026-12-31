@@ -15,6 +15,7 @@ export interface BrainConfig {
   url?: string; // e.g. https://vedis-engine.altronis.sg
   token?: string; // per-client bearer token
   timeoutMs?: number; // default 6000
+  listTimeoutMs?: number; // how long a list of tools, prompts or resources waits for it, default 15000
   /**
    * Which traffic gets the deep brain check (latency vs coverage):
    *  - 'all'      every tool call + response
@@ -81,13 +82,14 @@ export class BrainClient {
    * or null on ANY failure (disabled, timeout, network, non-2xx, unparseable)
    * so the caller falls back to the local rules. Never throws.
    */
-  async analyze(item: BrainItem, note: (why: string) => void = () => {}): Promise<BrainVerdict | null> {
+  async analyze(item: BrainItem, note: (why: string, unreadable?: boolean) => void = () => {}, atLeastMs = 0): Promise<BrainVerdict | null> {
     if (!this.enabled) {
       if (this.wanted) note('is on but has no address or token');
       return null;
     }
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.timeoutMs);
+    const limit = Math.max(this.timeoutMs, atLeastMs);
+    const timer = setTimeout(() => ac.abort(), limit);
     let reached = false;
     try {
       const res = await fetch(`${this.url}/analyze`, {
@@ -104,16 +106,21 @@ export class BrainClient {
         return null;
       }
       const v = JSON.parse(await res.text().then((t) => (reached = true, t))) as BrainVerdict;
+      // The engine says "allow" when it could not read its model's answer. That is no verdict.
+      if (v?.verdict === 'allow' && /^unparseable\b/.test(v.reasoning ?? '')) {
+        note('gave no readable verdict', true);
+        return null;
+      }
       if (v && (v.verdict === 'allow' || v.verdict === 'block' || v.verdict === 'redact')) {
         v.threats = v.threats ?? [];
         v.redactions = v.redactions ?? [];
         if (v.verdict !== 'block' && v.unread_chars) note(`left ${v.unread_chars} characters unread`);
         return v;
       }
-      note('gave no readable verdict');
+      note('gave no readable verdict', true);
       return null;
     } catch { // timeout / network error → fall back to local rules
-      note(ac.signal.aborted ? `gave no answer in ${this.timeoutMs} ms`
+      note(ac.signal.aborted ? `gave no answer in ${limit} ms`
         : reached ? 'gave no readable verdict' : 'could not be reached');
       return null;
     } finally {

@@ -29,12 +29,20 @@ const cases: Array<[string, () => Promise<void>]> = [
   ['a clean answer says nothing', async () => assert.deepEqual(await ask({}), { v: 'allow', notes: [] })],
   ['no answer in time is said', async () =>
     assert.deepEqual(await ask({ delay: 400 }), { v: null, notes: ['gave no answer in 150 ms'] })],
+  ['who can wait longer gets a slow answer too', async () => {
+    answer = { delay: 400 };
+    const notes: string[] = [];
+    const v = await new BrainClient({ enabled: true, url, token: 't', timeoutMs: 150 }).analyze({ direction: 'response', payload: {} }, (why) => notes.push(why), 2000);
+    assert.deepEqual([v?.verdict, notes], ['allow', []]);
+  }],
   ['an error from the service is said', async () =>
     assert.deepEqual(await ask({ status: 502 }), { v: null, notes: ['answered with error 502'] })],
   ['an answer without a verdict is said', async () =>
     assert.deepEqual(await ask({ body: '{"ok":1}' }), { v: null, notes: ['gave no readable verdict'] })],
   ['an answer that is not JSON is said', async () =>
     assert.deepEqual(await ask({ body: 'oops' }), { v: null, notes: ['gave no readable verdict'] })],
+  ['"allow" from a service that could not read its model is no verdict, and is said', async () =>
+    assert.deepEqual(await ask({ body: '{"verdict":"allow","threats":[],"redactions":[],"reasoning":"unparseable model output"}' }), { v: null, notes: ['gave no readable verdict'] })],
   ['a service that is down is said', async () =>
     assert.deepEqual(await ask({}, 'http://127.0.0.1:1'), { v: null, notes: ['could not be reached'] })],
   ['an allow that skipped the middle is said', async () =>

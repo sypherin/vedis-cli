@@ -18,6 +18,8 @@ const SHORT = 12; // a fixed text below this holds no instruction: "string", "ob
 const MOST_ROUNDS = 20;
 
 interface Spot { item: number; text: string; fixed: boolean; about: boolean; rules?: Threat[] }
+/** What one answer says about its items, taken apart. */
+export interface Described { method: string; result: Record<string, unknown>; items: unknown[]; spots: Spot[] }
 export interface Finding { name: string; rules: Threat[]; leftOut: boolean }
 
 type Visit = (text: string, key: string, fixed: boolean) => string;
@@ -37,7 +39,7 @@ function walk(value: unknown, key: string, visit: Visit): unknown {
 }
 
 /** Marks every text that has an instruction in it, or a part of one, with the rules that found it. */
-function mark(spots: Spot[], scanner: Scanner): void {
+export function markByRules({ spots }: Described, scanner: Scanner): void {
   let rounds = 0;
   // Each text by itself; then with the next ones, for one that is split; then the descriptions alone, without what
   // stands between them. All as one long text: a list can have a million short ones.
@@ -68,21 +70,34 @@ function mark(spots: Spot[], scanner: Scanner): void {
   }
 }
 
-/**
- * Looks for instructions in everything one answer describes. With `replace` each text that has one becomes a short
- * note, and the tool stays. When it is in a name, which can't be changed, the tool is left out.
- */
-export function checkDescriptions(method: string, result: Record<string, unknown>, scanner: Scanner, replace: boolean): { result: Record<string, unknown>; found: Finding[] } {
+/** Marks these texts wherever they stand, with a rule. */
+export function markTexts({ spots }: Described, texts: Set<string>, rule: Threat): void {
+  for (const s of spots) if (texts.has(s.text)) (s.rules ??= []).push(rule);
+}
+
+/** The texts no rule has found anything in, without single words, which hold no instruction. */
+export const unmarked = ({ spots }: Described): string[] =>
+  spots.filter((s) => !s.rules && !(/^[\x21-\x7e]*$/.test(s.text) && (s.fixed || s.text.length <= 40))).map((s) => s.text);
+
+/** Every text in what one answer describes. */
+export function takeApart(method: string, result: Record<string, unknown>): Described {
   const list = LISTS[method];
   const items = list === undefined ? [result] : result[list];
-  if (!Array.isArray(items)) return { result, found: [] };
   const spots: Spot[] = [];
+  if (!Array.isArray(items)) return { method, result, items: [], spots };
   items.forEach((it, item) => walk(it, 'description', (text, _key, fixed) => {
     spots.push({ item, text, fixed, about: isObject(it) && text === it['description'] });
     return text;
   }));
-  mark(spots, scanner);
+  return { method, result, items, spots };
+}
 
+/**
+ * What was marked, for each item. With `replace` each such text becomes a short note, and the tool stays. When it is
+ * in a name, which can't be changed, the tool is left out.
+ */
+export function putTogether({ method, result, items, spots }: Described, replace: boolean): { result: Record<string, unknown>; found: Finding[] } {
+  const list = LISTS[method];
   const found = new Map<number, Finding>();
   for (const s of spots) {
     if (!s.rules) continue;
@@ -101,4 +116,11 @@ export function checkDescriptions(method: string, result: Record<string, unknown
     return rules && !fixed ? NOTE : text;
   })).filter((_, item) => !found.get(item)?.leftOut);
   return { result: list === undefined ? (clean[0] ?? {}) as Record<string, unknown> : { ...result, [list]: clean }, found: [...found.values()] };
+}
+
+/** The word rules alone. */
+export function checkDescriptions(method: string, result: Record<string, unknown>, scanner: Scanner, replace: boolean): { result: Record<string, unknown>; found: Finding[] } {
+  const described = takeApart(method, result);
+  markByRules(described, scanner);
+  return putTogether(described, replace);
 }

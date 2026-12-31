@@ -6,7 +6,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import chalk from 'chalk';
 import type { AuditEntry, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, Threat, VedisConfig, AuditThreat, ScanResult } from '../types.js';
 import { Scanner } from '../middleware/scanner.js';
-import { checkDescriptions, isDescribing } from '../middleware/descriptions.js';
+import { isDescribing, markByRules, markTexts, putTogether, takeApart, unmarked, type Finding } from '../middleware/descriptions.js';
+import { DescriptionReader } from '../middleware/description-reader.js';
 import { PolicyEngine } from '../middleware/policy.js';
 import { OutputFilter } from '../middleware/filter.js';
 import { BrainClient } from '../middleware/brain.js';
@@ -96,6 +97,7 @@ const plainName = (name: string): string =>
 /** What the audit log keeps of the rules that matched. */
 const forAudit = (threats: Threat[]): AuditThreat[] => threats.map(({ type, location, length }) => ({ type, location, length }));
 
+const AI_RULE: Threat = { type: 'ai_check', pattern: '', severity: 'high', match: '', location: '', length: 0 };
 const CUT = '[REDACTED]';
 /** The AI service reads JSON, so it may quote a span the way JSON writes it. */
 const unquote = (span: string): string => { try { return String(JSON.parse(`"${span}"`)); } catch { return span; } };
@@ -150,6 +152,8 @@ export class Guard {
   private describedScanner: Scanner;
   /** How many tools, prompts and resources had an instruction in what is said about them. */
   described = 0;
+  private reader: DescriptionReader;
+  private saidNoAi = false;
   private policy: PolicyEngine;
   private filter: OutputFilter;
   private brain: BrainClient;
@@ -167,6 +171,7 @@ export class Guard {
     this.policy = new PolicyEngine(config.policy);
     this.filter = new OutputFilter(config.filter);
     this.brain = new BrainClient(config.brain);
+    this.reader = new DescriptionReader(this.brain, config.brain?.listTimeoutMs);
     if (this.brain.isWanted && !this.brain.isEnabled) {
       console.error(chalk.red('[vedis] WARNING: the AI check is on but has no address or token, so it checks NOTHING. Tool calls still go through the word rules. In tool results private data and secrets are cut, and words that look like an attack only get a warning.'));
     }
@@ -323,7 +328,7 @@ export class Guard {
   private async passAnswer(link: Link, m: JsonRpcResponse, pending: Pending, before: Promise<void>): Promise<void> {
     try {
       if (pending.method === 'tools/call') await this.checkAnswer(link, m, pending);
-      else if (isDescribing(pending.method) && isObject(m.result)) this.checkList(link, m, m.result, pending);
+      else if (isDescribing(pending.method) && isObject(m.result)) await this.checkList(link, m, m.result, pending);
       if (link.ended) await before; // until then an answer does not wait for a slower one
       link.toClient(m);
     } catch {
@@ -334,7 +339,7 @@ export class Guard {
 
   /**
    * The tool server has ended: wait until the answers it already gave have had their check and gone out, in order.
-   * Ends at the latest one AI time limit after its output is read.
+   * Ends at the latest one AI time limit after its output is read, that of a list if there is one.
    */
   async lastAnswers(link: Link, child: ChildProcess): Promise<void> {
     link.ended = true;
@@ -460,21 +465,55 @@ export class Guard {
   /**
    * What the tool server says about its tools, prompts and resources: every list, because a clean first one can be
    * followed by another. A text with an instruction in it is replaced, in the actions `warn` and `log` only reported.
+   * The word rules read all of it, then the AI check what they let through.
    */
-  private checkList(link: Link, resp: JsonRpcResponse, answer: Record<string, unknown>, { method, startTime }: Pending): void {
+  private async checkList(link: Link, resp: JsonRpcResponse, answer: Record<string, unknown>, { method, startTime }: Pending): Promise<void> {
     const action = this.config.scanner?.action ?? 'block';
-    const { result, found } = checkDescriptions(method, answer, this.describedScanner, action === 'block');
+    const list = takeApart(method, answer);
+    markByRules(list, this.describedScanner);
+    const texts = this.forAi(unmarked(list));
+    const read = texts.length > 0 ? await this.reader.read(texts) : undefined;
+    if (read) markTexts(list, read.bad, AI_RULE);
+    const { result, found } = putTogether(list, action === 'block');
     resp.result = result;
+    this.reportList(link, method, startTime, found);
+    if (!read || read.unread === 0) return;
+
+    const missed = `${read.unread} of ${texts.length} texts that the tool server says about itself (${method}) were read by the word rules only`;
+    console.error(chalk.yellow(`[vedis] WARNING: the AI check ${read.why}. ${missed}.${read.goesOn ? ' It goes on reading.' : ''}`));
+    this.auditContent(method, undefined, { filtered: [], aiCheck: `${read.why}; ${missed}` }, Date.now() - startTime);
+    if (read.goesOn) void read.later.then((bad) => {
+      if (bad.size === 0) return;
+      const rest = takeApart(method, answer);
+      markTexts(rest, bad, AI_RULE);
+      this.reportList(link, method, startTime, putTogether(rest, false).found, true);
+      const kind = method.split('/')[0]; // the next list has the note, so the client should ask for it
+      if (action === 'block' && method !== 'initialize' && !link.ended) link.toClient({ jsonrpc: '2.0', method: `notifications/${kind}/list_changed` });
+    });
+  }
+
+  /** Which descriptions the AI check reads: like tool results, so in mode 'flagged' only those with a mark. */
+  private forAi(texts: string[]): string[] {
+    if (this.brain.isWanted) return this.brain.mode === 'flagged' ? texts.filter((text) => this.describedScanner.scan(text).threats.length > 0) : texts;
+    if (!this.saidNoAi) console.error(chalk.yellow('[vedis] The AI check is off: what a tool server says about its tools is read by the word rules only.'));
+    this.saidNoAi = true;
+    return [];
+  }
+
+  /** One line and one entry in both logs for each tool with an instruction in what is said about it. */
+  private reportList(link: Link, method: string, startTime: number, found: Finding[], late = false): void {
+    const action = this.config.scanner?.action ?? 'block';
+    const removed = action === 'block' && !late;
     for (const { name, rules, leftOut } of found) {
       const tool = plainName(name);
       const types = rules.map((t) => t.type).join(', ');
-      const did = action !== 'block' ? 'passed on' : leftOut ? 'left out, because the instruction is in its name' : 'replaced by a note';
+      const did = late ? 'passed on, because it was found after the list had gone out' : !removed ? 'passed on' : leftOut ? 'left out, because the instruction is in its name' : 'replaced by a note';
       const reason = `instruction in a description, ${did}`;
       this.described++;
-      if (action !== 'log') console.error(chalk[action === 'block' ? 'red' : 'yellow'](`[vedis] ${action === 'block' ? 'REMOVED' : 'WARNING:'} an instruction in what the tool server says about ${tool} (${method}): ${types}. It was ${did}. ${this.described} so far.`));
+      if (action !== 'log') console.error(chalk[action === 'block' ? 'red' : 'yellow'](`[vedis] ${removed ? 'REMOVED' : late ? 'FOUND' : 'WARNING:'} an instruction in what the tool server says about ${tool} (${method}): ${types}. It was ${did}. ${this.described} so far.`));
       const latencyMs = Date.now() - startTime;
-      this.audit({ timestamp: new Date().toISOString(), direction: 'response', method, tool, blocked: action === 'block', threats: rules.map(({ type }) => ({ type, location: 'description', length: 0 })), filtered: [], latencyMs, reason });
-      this.emitCall(link, { tool, verdict: action === 'block' ? 'deny' : 'flag', reason: `${reason}: ${types}`, policyHits: ['scanner:description'], latencyMs });
+      this.audit({ timestamp: new Date().toISOString(), direction: 'response', method, tool, blocked: removed, threats: rules.map(({ type }) => ({ type, location: 'description', length: 0 })), filtered: [], latencyMs, reason });
+      this.emitCall(link, { tool, verdict: removed ? 'deny' : 'flag', reason: `${reason}: ${types}`, policyHits: ['scanner:description'], latencyMs });
     }
   }
 
