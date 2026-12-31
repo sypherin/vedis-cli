@@ -85,7 +85,9 @@ for (const kind of ['stdio', 'serve'] as const) {
     await Promise.all(Array.from({ length: 1000 }, (_, i) => p.send(cancel(i))));
     await p.send(call('room', 'echo', { q: 'hello' }));
     assert.equal(textOf(await answer(p, 'room')), 'hello');
-    assert.equal(reached(p, '"notifications/cancelled"'), 1000); // the tool server hears of it
+    // The tool server hears of it. Its screen can lag behind the answer on a busy machine, so wait for it.
+    await until(() => reached(p, '"notifications/cancelled"') >= 1000, 'the cancels at the tool server', 15_000);
+    assert.equal(reached(p, '"notifications/cancelled"'), 1000);
     assert.equal(p.out.filter((m) => typeof m.id === 'number').length, 0);
   });
 
